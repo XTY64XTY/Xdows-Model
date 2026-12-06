@@ -8,6 +8,10 @@
 
 Native modes:
 
+- Recommended for routine use: Flash for a lightweight, lower-false-positive scan; Adaptive for staged scanning that balances detection and false positives.
+- Standard and Pro remain available as direct model modes for compatibility, debugging, and evaluation. Adaptive already uses Flash first, then Standard, and finally Pro when earlier stages cannot safely clear a file; these are implementation stages, not three additional user-facing presets.
+- The caller keeps Standard as its no-argument default for compatibility. Choose `-a` explicitly for the recommended balanced scan.
+
 Model files live in a dedicated `Models` directory — source: `Xdows-Model-Invoker\Models\`, build output: `Models\` next to `Xdows-Model-Invoker.dll`. The invoker looks there first and falls back to the assembly directory for pre-existing deployments. Models are copied to the output directory (`PreserveNewest`); they are no longer embedded in the assembly, so the dll stays small and the model set is shipped alongside it.
 
 - Standard: `Models\Xdows-Model.onnx`
