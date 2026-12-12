@@ -525,59 +525,23 @@ internal static class ProImportBehaviorArchitectureTests
         if (deduplicated.Samples.Count(sample => sample.Label) != 2 || deduplicated.Samples.Count(sample => !sample.Label) != 3)
             throw new InvalidOperationException("内容哈希去重改变了类别分布以外的样本。");
 
-        // 分组隔离：同 GroupKey 的样本必须整体落在同一侧。
-        var grouped = new List<ProStackingSample>();
-        for (int group = 0; group < 10; group++)
+        // 分层随机切分：黑白两侧都必须包含训练样本和测试样本，且索引不能交叉。
+        var stratified = Enumerable.Range(0, 20)
+            .Select(index => new ProStackingSample(features, index % 2 == 0) { ContentHash = $"S{index}" })
+            .ToList();
+        ProDatasetSplitResult stratifiedSplit = ProDatasetSplitter.Split(stratified, config);
+        if (stratifiedSplit.TrainIndices.Count + stratifiedSplit.TestIndices.Count != stratifiedSplit.Samples.Count ||
+            stratifiedSplit.TrainIndices.Intersect(stratifiedSplit.TestIndices).Any())
         {
-            bool label = group % 2 == 0;
-            for (int member = 0; member < 4; member++)
-            {
-                grouped.Add(new ProStackingSample(features, label)
-                {
-                    GroupKey = $"family-{group}",
-                    ContentHash = $"H{group}-{member}"
-                });
-            }
+            throw new InvalidOperationException("分层切分后的训练集与测试集索引无效。");
         }
-
-        ProDatasetSplitResult groupSplit = ProDatasetSplitter.Split(grouped, config);
-        if (!groupSplit.Diagnostics.GroupIsolationApplied || groupSplit.Diagnostics.DistinctGroupCount != 10)
-            throw new InvalidOperationException("分组隔离没有被识别为启用状态。");
-        if (groupSplit.TrainIndices.Count + groupSplit.TestIndices.Count != groupSplit.Samples.Count)
-            throw new InvalidOperationException("分组切分后训练集与测试集样本数之和不等于去重后的样本总数。");
-        if (groupSplit.TrainIndices.Distinct().Count() != groupSplit.TrainIndices.Count ||
-            groupSplit.TestIndices.Distinct().Count() != groupSplit.TestIndices.Count ||
-            groupSplit.TrainIndices.Intersect(groupSplit.TestIndices).Any())
-        {
-            throw new InvalidOperationException("分组切分产生了重复或交叉的样本索引。");
-        }
-
-        var groupSides = new Dictionary<string, HashSet<bool>>(StringComparer.Ordinal);
-        var testSet = groupSplit.TestIndices.ToHashSet();
-        for (int index = 0; index < groupSplit.Samples.Count; index++)
-        {
-            string key = groupSplit.Samples[index].GroupKey!;
-            if (!groupSides.TryGetValue(key, out HashSet<bool>? sides))
-            {
-                sides = new HashSet<bool>();
-                groupSides.Add(key, sides);
-            }
-            sides.Add(testSet.Contains(index));
-        }
-        foreach ((string key, HashSet<bool> sides) in groupSides)
-        {
-            if (sides.Count != 1)
-                throw new InvalidOperationException($"分组 {key} 的样本被切到了训练集与测试集两侧。");
-        }
-        if (!groupSplit.Diagnostics.GroupIsolationApplied || groupSplit.Diagnostics.TestGroupCount == 0)
-            throw new InvalidOperationException("分组切分没有把任何分组放进测试集。");
 
         foreach ((string name, IReadOnlyList<int> indices) in new[]
                  {
-                     ("训练集", groupSplit.TrainIndices), ("测试集", groupSplit.TestIndices)
+                     ("训练集", stratifiedSplit.TrainIndices), ("测试集", stratifiedSplit.TestIndices)
                  })
         {
-            if (!indices.Any(i => groupSplit.Samples[i].Label) || !indices.Any(i => !groupSplit.Samples[i].Label))
+            if (!indices.Any(i => stratifiedSplit.Samples[i].Label) || !indices.Any(i => !stratifiedSplit.Samples[i].Label))
                 throw new InvalidOperationException($"{name}缺少某一类别的样本。");
         }
 
@@ -631,7 +595,7 @@ internal static class ProImportBehaviorArchitectureTests
         if (!emptyRejected)
             throw new InvalidOperationException("空训练数据必须抛出可诊断异常。");
 
-        Console.WriteLine("PASS: Pro 数据集切分完成内容哈希去重、分组隔离与可选时间切分，并区分缺少时间键/空数据。");
+        Console.WriteLine("PASS: Pro 数据集切分完成内容哈希去重、分层随机切分与可选时间切分，并区分缺少时间键/空数据。");
     }
 
     /// <summary>

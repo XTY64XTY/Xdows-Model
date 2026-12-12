@@ -6,9 +6,6 @@ namespace Xdows_Model_Maker;
 
 internal sealed record ProStackingSample(float[] Features, bool Label)
 {
-    /// <summary>可选的分组键（如恶意软件家族）：同组样本不会被切分到训练/测试两侧。</summary>
-    public string? GroupKey { get; init; }
-
     /// <summary>可选的时间排序键（如 PE 时间戳），供 <see cref="ProDatasetSplitMode.TimeOrdered"/> 使用。</summary>
     public long? TimeKey { get; init; }
 

@@ -122,12 +122,6 @@ public class TrainingConfig
     /// </summary>
     public bool ProDeduplicateByContentHash { get; set; } = true;
 
-    /// <summary>
-    /// 是否要求携带相同 <c>GroupKey</c>（如恶意软件家族）的样本整体落在训练集或测试集的同一侧。
-    /// 样本未提供 <c>GroupKey</c> 时该项不生效，切分报告会明确说明未启用分组隔离。
-    /// </summary>
-    public bool ProEnforceGroupIsolation { get; set; } = true;
-
     /// <summary>解析并校验 Pro 外层测试集比例。</summary>
     public double ResolveProTestFraction()
     {
@@ -247,7 +241,7 @@ public class TrainingConfig
         Console.WriteLine($"导入行为特征: DLL {ImportHashConfig.DllHashDimensions} + API {ImportHashConfig.ApiHashDimensions} + 统计 {FeatureSchema.ProImportStatsCount} 维 ({ImportHashConfig.Algorithm}, 种子 {ImportHashConfig.Seed})");
         Console.WriteLine($"总特征维度: {FeatureSchema.ProHybridFeatureCount} (299 + 68 + 120 + 32 + {FeatureSchema.ProImportBehaviorCount})");
         Console.WriteLine($"外层切分方式: {(ProSplitMode == ProDatasetSplitMode.TimeOrdered ? "时间切分" : "分层随机切分")}，测试集比例: {ResolveProTestFraction():P2}");
-        Console.WriteLine($"内容哈希去重: {ProDeduplicateByContentHash}，分组隔离: {ProEnforceGroupIsolation}");
+        Console.WriteLine($"内容哈希去重: {ProDeduplicateByContentHash}");
         Console.WriteLine("========================\n");
     }
 }
