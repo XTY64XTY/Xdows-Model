@@ -18,7 +18,7 @@ namespace Xdows_Model_Invoker
         private const string DefaultFlashModelFileName = "Xdows-Model-Flash.onnx";
         private const string DefaultProModelFileName = "Xdows-Model-Pro.onnx";
         private static readonly TrainingConfig _defaultConfig = new();
-        private static readonly object _initLock = new();
+        private static readonly Lock _initLock = new();
         private static InferenceSession? _session;
         private static string? _loadedModelPath;
         private static ModelMode _mode = ModelMode.Standard;
@@ -264,11 +264,9 @@ namespace Xdows_Model_Invoker
         /// </summary>
         public static ScanVerdict ClassifyVerdict(float probability, float fixedThreshold, float recommendedThreshold)
         {
-            if (probability >= fixedThreshold)
-                return ScanVerdict.Malware;
-            if (probability >= recommendedThreshold)
-                return ScanVerdict.Suspicious;
-            return ScanVerdict.Clean;
+            return probability >= fixedThreshold
+                ? ScanVerdict.Malware
+                : probability >= recommendedThreshold ? ScanVerdict.Suspicious : ScanVerdict.Clean;
         }
 
         /// <summary>
@@ -489,8 +487,8 @@ namespace Xdows_Model_Invoker
 
         internal static float RunProbability(InferenceSession session, float[] features, int featureCount)
         {
-            var featuresTensor = new DenseTensor<float>(new Memory<float>(features, 0, featureCount), new[] { 1, featureCount });
-            var labelTensor = new DenseTensor<bool>(new Memory<bool>(new bool[] { false }), new[] { 1, 1 });
+            var featuresTensor = new DenseTensor<float>(new Memory<float>(features, 0, featureCount), [1, featureCount]);
+            var labelTensor = new DenseTensor<bool>(new Memory<bool>([false]), [1, 1]);
 
             var inputs = new List<NamedOnnxValue>
             {
@@ -581,13 +579,11 @@ namespace Xdows_Model_Invoker
 
         private static float NormalizeThreshold(float threshold)
         {
-            if (float.IsNaN(threshold) || float.IsInfinity(threshold))
-                throw new ArgumentOutOfRangeException(nameof(threshold), "Threshold must be a finite percentage.");
-
-            if (threshold is < 0 or > 100)
-                throw new ArgumentOutOfRangeException(nameof(threshold), "Threshold must be between 0 and 100.");
-
-            return threshold;
+            return float.IsNaN(threshold) || float.IsInfinity(threshold)
+                ? throw new ArgumentOutOfRangeException(nameof(threshold), "Threshold must be a finite percentage.")
+                : threshold is < 0 or > 100
+                ? throw new ArgumentOutOfRangeException(nameof(threshold), "Threshold must be between 0 and 100.")
+                : threshold;
         }
     }
 }

@@ -52,7 +52,7 @@ internal sealed class ProStackingTrainingResult
             FeatureHash = ProBranches.ComputeFeatureLayoutHash(),
             FusionModelFileName = Path.GetFileName(fusionOnnxPath),
             FusionInputCount = BranchModels.Count,
-            Branches = BranchModels
+            Branches = [.. BranchModels
                 .OrderBy(branch => (int)branch.Branch)
                 .Select(branch => new ProBranchManifestEntry
                 {
@@ -61,8 +61,7 @@ internal sealed class ProStackingTrainingResult
                     InputDimension = branch.FeatureCount,
                     FeatureOffset = ProBranches.Offset(branch.Branch),
                     FeatureCount = branch.FeatureCount
-                })
-                .ToList(),
+                })],
             HashAlgorithm = ImportHashConfig.Algorithm,
             HashSeed = ImportHashConfig.Seed,
             DllHashDimensions = ImportHashConfig.DllHashDimensions,
@@ -80,23 +79,15 @@ internal sealed class ProStackingTrainingResult
     }
 }
 
-internal sealed class ProStackingTrainer
+internal sealed class ProStackingTrainer(MLContext mlContext, TrainingConfig config, ProGbdtLearner branchLearner)
 {
-    private static readonly ProBranch[] Branches = ProBranches.All.ToArray();
+    private static readonly ProBranch[] Branches = [.. ProBranches.All];
     private const int RequestedFoldCount = 5;
     private const int MinimumSamplesForParallelBranches = 4_096;
-    private readonly MLContext _mlContext;
-    private readonly TrainingConfig _config;
-    private readonly ProGbdtLearner _branchLearner;
-    private readonly int _maxParallelBranchCount;
-
-    public ProStackingTrainer(MLContext mlContext, TrainingConfig config, ProGbdtLearner branchLearner)
-    {
-        _mlContext = mlContext;
-        _config = config;
-        _branchLearner = branchLearner;
-        _maxParallelBranchCount = Math.Clamp(config.ProMaxParallelBranches, 1, Branches.Length);
-    }
+    private readonly MLContext _mlContext = mlContext;
+    private readonly TrainingConfig _config = config;
+    private readonly ProGbdtLearner _branchLearner = branchLearner;
+    private readonly int _maxParallelBranchCount = Math.Clamp(config.ProMaxParallelBranches, 1, Branches.Length);
 
     public ProStackingTrainingResult Train(IReadOnlyList<ProStackingSample> samples)
     {
@@ -138,7 +129,7 @@ internal sealed class ProStackingTrainer
         var fusionPipeline = _mlContext.BinaryClassification.Trainers.SdcaLogisticRegression(
             labelColumnName: nameof(ProFusionTrainingData.Label),
             featureColumnName: nameof(ProFusionTrainingData.Features));
-        ITransformer fusionModel = fusionPipeline.Fit(fusionTrainingData);
+        var fusionModel = fusionPipeline.Fit(fusionTrainingData);
 
         Stopwatch finalTrainingStopwatch = Stopwatch.StartNew();
         var finalBranches = TrainBranches(data, trainIndices, parallelBranchCount, threadsPerBranch);
@@ -212,7 +203,7 @@ internal sealed class ProStackingTrainer
     {
         var rows = new ProFusionTrainingData[indices.Count];
         if (rows.Length == 0)
-            return new List<ProFusionTrainingData>();
+            return [];
 
         int workerCount = Math.Clamp(maxWorkerCount ?? Environment.ProcessorCount, 1, rows.Length);
         var workers = new BranchPredictionEngines[workerCount];
@@ -244,7 +235,7 @@ internal sealed class ProStackingTrainer
                 engines?.Dispose();
         }
 
-        return new List<ProFusionTrainingData>(rows);
+        return [.. rows];
     }
 
     internal IReadOnlyList<ProBranchModel> TrainBranches(
@@ -305,7 +296,10 @@ internal sealed class ProStackingTrainer
         ProBranches.Copy(features, branch, destination);
     }
 
-    internal static int BranchFeatureCount(ProBranch branch) => ProBranches.FeatureCount(branch);
+    internal static int BranchFeatureCount(ProBranch branch)
+    {
+        return ProBranches.FeatureCount(branch);
+    }
 
     private static List<int[]> CreateStratifiedFolds(IReadOnlyList<ProStackingSample> samples, IReadOnlyList<int> indices, int foldCount, int seed)
     {
@@ -317,7 +311,7 @@ internal sealed class ProStackingTrainer
             for (int i = 0; i < labelIndices.Length; i++)
                 folds[i % foldCount].Add(labelIndices[i]);
         }
-        return folds.Select(fold => fold.OrderBy(_ => random.Next()).ToArray()).ToList();
+        return [.. folds.Select(fold => fold.OrderBy(_ => random.Next()).ToArray())];
     }
 
     private sealed class BranchPredictionEngines : IDisposable
@@ -365,6 +359,6 @@ internal sealed class ProStackingTrainer
 public class ProFusionTrainingData
 {
     [VectorType(FeatureSchema.ProFusionFeatureCount)]
-    public float[] Features { get; set; } = Array.Empty<float>();
+    public float[] Features { get; set; } = [];
     public bool Label { get; set; }
 }
