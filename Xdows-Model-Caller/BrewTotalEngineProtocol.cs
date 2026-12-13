@@ -314,6 +314,10 @@ public sealed class BrewTotalEngineProtocol
         return Convert.ToHexString(SHA256.HashData(stream)).ToLowerInvariant();
     }
 
+    /// <summary>构造不带目标信息的错误帧，供启动参数/初始化失败时使用。</summary>
+    public static string CreateErrorResponse(string code, string message) =>
+        CreateError(null, null, null, null, code, message);
+
     private static string CreateError(
         string? taskId,
         string? filePath,

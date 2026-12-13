@@ -39,6 +39,9 @@ internal static class Program
 
     private static void Main(string[] args)
     {
+        bool engineProtocol = args.Any(IsEngineArgument) ||
+            (IsEngineHost() && !args.Any(IsHelpArgument));
+
         if (args.Any(IsHelpArgument))
         {
             PrintBanner();
@@ -46,7 +49,7 @@ internal static class Program
             return;
         }
 
-        if (args.Any(argument => argument.Equals("--engine", StringComparison.OrdinalIgnoreCase)))
+        if (engineProtocol)
         {
             RunEngineProtocol(args);
             return;
@@ -82,9 +85,15 @@ internal static class Program
 
     private static void RunEngineProtocol(string[] args)
     {
+        // 规范 3.1：引擎进程不得向 stderr 写诊断输出，stdout 只允许 NDJSON。
+        // 底层可能直接写 Console.Error（如阈值清单被忽略），统一在此屏蔽，失败改用错误帧上报。
+        Console.SetError(TextWriter.Null);
+
         if (!TryParseOptions(args, out CallerOptions options, out string? error))
         {
-            Console.Error.WriteLine($"参数错误：{error}");
+            WriteFrame(BrewTotalEngineProtocol.CreateErrorResponse(
+                "ERR_INITIALIZATION", $"Invalid arguments: {error}"));
+            Environment.ExitCode = 1;
             return;
         }
 
@@ -94,15 +103,14 @@ internal static class Program
             using IScanEngine engine = CreateEngine(options);
             engine.Initialize();
 
+            // 静默写入时先用它确认底层没碰 stdout，再启动协议。
             var protocol = new BrewTotalEngineProtocol(path =>
             {
                 ScanResult result = engine.Scan(path);
                 return (result.Verdict, result.Probability);
             });
 
-            Console.Out.WriteLine(protocol.CreateReadyResponse());
-            Console.Out.Flush();
-            Console.Error.WriteLine($"BrewTotal engine ready in {options.Mode} mode.");
+            WriteFrame(protocol.CreateReadyResponse());
 
             string? requestLine;
             while ((requestLine = Console.In.ReadLine()) != null)
@@ -111,17 +119,34 @@ internal static class Program
                     continue;
 
                 bool exit = protocol.HandleRequest(requestLine, out string responseJson);
-                Console.Out.WriteLine(responseJson);
-                Console.Out.Flush();
+                WriteFrame(responseJson);
                 if (exit)
                     return;
             }
         }
         catch (Exception ex)
         {
-            Console.Error.WriteLine($"BrewTotal engine initialization failed: {ToSingleLine(ex.Message)}");
+            WriteFrame(BrewTotalEngineProtocol.CreateErrorResponse(
+                "ERR_INITIALIZATION", $"Engine initialization failed: {ToSingleLine(ex.Message)}"));
+            Environment.ExitCode = 1;
         }
     }
+
+    private static void WriteFrame(string json)
+    {
+        Console.Out.WriteLine(json);
+        Console.Out.Flush();
+    }
+
+    private static bool IsEngineArgument(string argument) =>
+        argument.Equals("--engine", StringComparison.OrdinalIgnoreCase);
+
+    /// <summary>
+    /// BrewTotal 平台按规范直接启动引擎进程、不带任何参数，此时 stdin/stdout 都被重定向。
+    /// 交互式控制台不会重定向这两个流，因此用它区分两种启动方式。
+    /// </summary>
+    private static bool IsEngineHost() =>
+        Console.IsInputRedirected && Console.IsOutputRedirected;
 
     private static void PrintBanner()
     {
@@ -297,7 +322,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         out CallerOptions options,
         out string? error)
     {
-        CallerMode mode = CallerMode.Standard;
+        CallerMode mode = CallerMode.Flash;
         bool modeSpecified = false;
         string? modelPath = null;
         bool useFixedThreshold = false;
@@ -351,7 +376,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         }
 
         if (engineProtocol && !modeSpecified)
-            mode = CallerMode.Adaptive;
+            mode = CallerMode.Flash;
 
         options = new CallerOptions(mode, modelPath, useFixedThreshold, engineProtocol);
         error = null;
@@ -406,18 +431,18 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("  Xdows-Model-Caller.exe [-f|-a|-s|-p] [--model <模型路径>] [--engine]");
         Console.WriteLine();
         Console.WriteLine("推荐模式：");
-        Console.WriteLine("  -f                  Flash：轻量快速，偏低误报");
+        Console.WriteLine("  -f                  Flash：轻量快速，偏低误报；不带参数与 BrewTotal 引擎模式默认使用此模型");
         Console.WriteLine("  -a                  Adaptive：分阶段查杀，检出与误报平衡");
         Console.WriteLine();
         Console.WriteLine("底层直测模式（保留用于兼容、调试和模型对比）：");
-        Console.WriteLine("  -s                  仅运行 Standard 模型；不带参数时仍默认为此模式");
+        Console.WriteLine("  -s                  仅运行 Standard 模型");
         Console.WriteLine("  -p                  仅运行 Pro 模型；Adaptive 的末级模型");
         Console.WriteLine("  Adaptive 会按需串联 Flash、Standard、Pro，不是第四个独立模型。");
         Console.WriteLine();
         Console.WriteLine("其他选项：");
         Console.WriteLine("  --model <路径>      指定模型文件；Adaptive 模式可指定模型目录");
         Console.WriteLine("  --fixed-threshold   忽略模型旁的阈值清单，使用配置里的固定阈值");
-        Console.WriteLine("  --engine            以 BrewTotal 常驻引擎模式运行；stdin/stdout 使用 NDJSON 协议");
+        Console.WriteLine("  --engine            强制以 BrewTotal 常驻引擎模式运行；stdin 与 stdout 均被重定向时自动启用，无需该参数");
         Console.WriteLine("  -h, --help, /?      显示此帮助菜单");
         Console.WriteLine();
         Console.WriteLine("阈值说明：");
@@ -437,6 +462,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("示例：");
         Console.WriteLine("  Xdows-Model-Caller.exe");
         Console.WriteLine("  Xdows-Model-Caller.exe -p");
+        Console.WriteLine("  Xdows-Model-Caller.exe");
         Console.WriteLine("  Xdows-Model-Caller.exe -a --model \"D:\\Models\"");
         Console.WriteLine("  Xdows-Model-Caller.exe -a --engine");
     }
