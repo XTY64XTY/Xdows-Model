@@ -13,7 +13,11 @@ internal static class Program
         Adaptive
     }
 
-    private sealed record CallerOptions(CallerMode Mode, string? ModelPath, bool UseFixedThreshold);
+    private sealed record CallerOptions(
+        CallerMode Mode,
+        string? ModelPath,
+        bool UseFixedThreshold,
+        bool EngineProtocol);
 
     private interface IScanEngine : IDisposable
     {
@@ -35,13 +39,20 @@ internal static class Program
 
     private static void Main(string[] args)
     {
-        PrintBanner();
-
         if (args.Any(IsHelpArgument))
         {
+            PrintBanner();
             PrintUsage();
             return;
         }
+
+        if (args.Any(argument => argument.Equals("--engine", StringComparison.OrdinalIgnoreCase)))
+        {
+            RunEngineProtocol(args);
+            return;
+        }
+
+        PrintBanner();
 
         if (!TryParseOptions(args, out CallerOptions options, out string? error))
         {
@@ -66,6 +77,49 @@ internal static class Program
         catch (Exception ex)
         {
             Console.WriteLine($"模型返回：Error(初始化模型过程中发生错误：{ToSingleLine(ex.Message)})");
+        }
+    }
+
+    private static void RunEngineProtocol(string[] args)
+    {
+        if (!TryParseOptions(args, out CallerOptions options, out string? error))
+        {
+            Console.Error.WriteLine($"参数错误：{error}");
+            return;
+        }
+
+        try
+        {
+            ModelInvoker.AutoThresholdSelection = !options.UseFixedThreshold;
+            using IScanEngine engine = CreateEngine(options);
+            engine.Initialize();
+
+            var protocol = new BrewTotalEngineProtocol(path =>
+            {
+                ScanResult result = engine.Scan(path);
+                return (result.Verdict, result.Probability);
+            });
+
+            Console.Out.WriteLine(protocol.CreateReadyResponse());
+            Console.Out.Flush();
+            Console.Error.WriteLine($"BrewTotal engine ready in {options.Mode} mode.");
+
+            string? requestLine;
+            while ((requestLine = Console.In.ReadLine()) != null)
+            {
+                if (string.IsNullOrWhiteSpace(requestLine))
+                    continue;
+
+                bool exit = protocol.HandleRequest(requestLine, out string responseJson);
+                Console.Out.WriteLine(responseJson);
+                Console.Out.Flush();
+                if (exit)
+                    return;
+            }
+        }
+        catch (Exception ex)
+        {
+            Console.Error.WriteLine($"BrewTotal engine initialization failed: {ToSingleLine(ex.Message)}");
         }
     }
 
@@ -247,6 +301,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         bool modeSpecified = false;
         string? modelPath = null;
         bool useFixedThreshold = false;
+        bool engineProtocol = false;
 
         for (int index = 0; index < args.Length; index++)
         {
@@ -271,6 +326,12 @@ private static void PrintActiveThreshold(CallerMode mode)
                 continue;
             }
 
+            if (string.Equals(argument, "--engine", StringComparison.OrdinalIgnoreCase))
+            {
+                engineProtocol = true;
+                continue;
+            }
+
             if (string.Equals(argument, "--model", StringComparison.OrdinalIgnoreCase))
             {
                 if (++index >= args.Length)
@@ -289,7 +350,10 @@ private static void PrintActiveThreshold(CallerMode mode)
             return false;
         }
 
-        options = new CallerOptions(mode, modelPath, useFixedThreshold);
+        if (engineProtocol && !modeSpecified)
+            mode = CallerMode.Adaptive;
+
+        options = new CallerOptions(mode, modelPath, useFixedThreshold, engineProtocol);
         error = null;
         return true;
     }
@@ -339,7 +403,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("帮助菜单");
         Console.WriteLine();
         Console.WriteLine("用法：");
-        Console.WriteLine("  Xdows-Model-Caller.exe [-f|-a|-s|-p] [--model <模型路径>]");
+        Console.WriteLine("  Xdows-Model-Caller.exe [-f|-a|-s|-p] [--model <模型路径>] [--engine]");
         Console.WriteLine();
         Console.WriteLine("推荐模式：");
         Console.WriteLine("  -f                  Flash：轻量快速，偏低误报");
@@ -353,6 +417,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("其他选项：");
         Console.WriteLine("  --model <路径>      指定模型文件；Adaptive 模式可指定模型目录");
         Console.WriteLine("  --fixed-threshold   忽略模型旁的阈值清单，使用配置里的固定阈值");
+        Console.WriteLine("  --engine            以 BrewTotal 常驻引擎模式运行；stdin/stdout 使用 NDJSON 协议");
         Console.WriteLine("  -h, --help, /?      显示此帮助菜单");
         Console.WriteLine();
         Console.WriteLine("阈值说明：");
@@ -373,5 +438,6 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("  Xdows-Model-Caller.exe");
         Console.WriteLine("  Xdows-Model-Caller.exe -p");
         Console.WriteLine("  Xdows-Model-Caller.exe -a --model \"D:\\Models\"");
+        Console.WriteLine("  Xdows-Model-Caller.exe -a --engine");
     }
 }

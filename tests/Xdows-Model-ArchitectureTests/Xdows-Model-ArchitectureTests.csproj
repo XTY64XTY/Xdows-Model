@@ -8,5 +8,6 @@
   <ItemGroup>
     <ProjectReference Include="..\..\Xdows-Model-Invoker\Xdows-Model-Invoker.csproj" />
     <ProjectReference Include="..\..\Xdows-Model-Maker\Xdows-Model-Maker.csproj" />
+    <ProjectReference Include="..\..\Xdows-Model-Caller\Xdows-Model-Caller.csproj" />
   </ItemGroup>
 </Project>

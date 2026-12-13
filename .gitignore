@@ -366,3 +366,4 @@ MigrationBackup/
 FodyWeavers.xsd
 /.omo/
 /.workbuddy/memory
+/.veyra-worker

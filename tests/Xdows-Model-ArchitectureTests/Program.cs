@@ -4,6 +4,7 @@ using Xdows_Model_ArchitectureTests;
 using Xdows_Model_Config;
 using Xdows_Model_Invoker;
 using Xdows_Model_Maker;
+using Xdows_Model_Caller;
 
 if (args.Length > 0 && args[0].Equals("--benchmark-pro-prepare", StringComparison.OrdinalIgnoreCase))
 {
@@ -78,7 +79,11 @@ AssertThreeTierVerdict();
 AssertProParallelScoringEquivalence();
 AssertTrainingThreadResolution();
 AssertModelDirectoryLayout();
+FeatureCacheStoreArchitectureTests.Run(
+    peSamplePath,
+    Path.Combine(Environment.SystemDirectory, "kernel32.dll"));
 ProImportBehaviorArchitectureTests.Run(peSamplePath);
+BrewTotalEngineProtocolTests.Run(peSamplePath);
 Console.WriteLine("PASS: Standard training policy preserves class balance and optimizes recall under an FPR cap.");
 Console.WriteLine("PASS: Pro training reuses prepared features and branch copies preserve feature values.");
 Console.WriteLine("PASS: Threshold sweep matches the exhaustive per-row confusion matrix.");

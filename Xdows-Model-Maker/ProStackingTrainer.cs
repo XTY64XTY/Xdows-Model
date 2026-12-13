@@ -1,5 +1,6 @@
 using Microsoft.ML;
 using Microsoft.ML.Data;
+using System.Diagnostics;
 using Xdows_Model_Config;
 
 namespace Xdows_Model_Maker;
@@ -114,11 +115,13 @@ internal sealed class ProStackingTrainer
             ? _maxParallelBranchCount
             : 1;
         int trainingThreadCount = TrainingHardware.ResolveTrainingThreadCount(_config.TrainingThreadCount);
+        parallelBranchCount = Math.Min(parallelBranchCount, Math.Max(1, trainingThreadCount / 2));
         int threadsPerBranch = Math.Max(1, trainingThreadCount / parallelBranchCount);
         Console.WriteLine($"  Pro 并行度：{parallelBranchCount} 个分支，LightGBM 每分支线程：{threadsPerBranch}");
         var folds = CreateStratifiedFolds(data, trainIndices, foldCount, (_config.RandomSeed ?? 43846) + 1);
         ProDatasetReporter.Print(split, foldCount);
         var oofRows = new List<ProFusionTrainingData>(trainIndices.Count);
+        Stopwatch oofStopwatch = Stopwatch.StartNew();
 
         for (int fold = 0; fold < folds.Count; fold++)
         {
@@ -126,8 +129,10 @@ internal sealed class ProStackingTrainer
             var foldTraining = trainIndices.Where(i => !validationSet.Contains(i)).ToArray();
             var branchModels = TrainBranches(data, foldTraining, parallelBranchCount, threadsPerBranch);
             oofRows.AddRange(ScoreSamples(data, folds[fold], branchModels));
-            Console.WriteLine($"  OOF 进度：{fold + 1}/{folds.Count}");
+            Console.WriteLine($"  OOF 进度：{fold + 1}/{folds.Count}，累计 {oofStopwatch.Elapsed.TotalSeconds:F1}s");
         }
+        oofStopwatch.Stop();
+        Console.WriteLine($"  OOF 阶段耗时：{oofStopwatch.Elapsed.TotalSeconds:F1}s");
 
         IDataView fusionTrainingData = _mlContext.Data.LoadFromEnumerable(oofRows);
         var fusionPipeline = _mlContext.BinaryClassification.Trainers.SdcaLogisticRegression(
@@ -135,7 +140,10 @@ internal sealed class ProStackingTrainer
             featureColumnName: nameof(ProFusionTrainingData.Features));
         ITransformer fusionModel = fusionPipeline.Fit(fusionTrainingData);
 
+        Stopwatch finalTrainingStopwatch = Stopwatch.StartNew();
         var finalBranches = TrainBranches(data, trainIndices, parallelBranchCount, threadsPerBranch);
+        finalTrainingStopwatch.Stop();
+        Console.WriteLine($"  最终分支训练耗时：{finalTrainingStopwatch.Elapsed.TotalSeconds:F1}s");
         List<ProFusionTrainingData> testRows = ScoreSamples(data, testIndices, finalBranches);
 
         IDataView testData = _mlContext.Data.LoadFromEnumerable(testRows);

@@ -68,6 +68,7 @@ public class TrainingConfig
 {
     public string BlackFolder { get; set; } = "D:\\Code\\Model\\Files\\Black";
     public string WhiteFolder { get; set; } = "D:\\Code\\Model\\Files\\White";
+    public string FeatureCacheFolder { get; set; } = "D:\\Code\\Model\\Files\\Feature";
     public string ModelPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model.zip");
     public string OnnxPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model.onnx");
     public string FlashModelPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model-Flash.zip");

@@ -12,6 +12,18 @@ Native modes:
 - Standard and Pro remain available as direct model modes for compatibility, debugging, and evaluation. Adaptive already uses Flash first, then Standard, and finally Pro when earlier stages cannot safely clear a file; these are implementation stages, not three additional user-facing presets.
 - The caller keeps Standard as its no-argument default for compatibility. Choose `-a` explicitly for the recommended balanced scan.
 
+### BrewTotal engine protocol
+
+The caller can run as a persistent BrewTotal engine process:
+
+```powershell
+Xdows-Model-Caller.exe -a --engine
+```
+
+In this mode stdout contains only BrewTotal NDJSON frames, while diagnostics go to stderr. The process emits an `engine_status.code=SUCCESS` ready frame, then accepts one JSON request per stdin line and writes one JSON response per line. Supported request fields are `task_info`, `target` (`LOCAL_PATH`), and `scan_options`; `target_info` is always returned in responses. Send `{"command":"EXIT"}` to stop the engine cleanly.
+
+The protocol follows the local BrewTotal specification saved in `BrewTotal 扫描矩阵开放平台 - 恶意文件分析、多引擎扫描、社区讨论与 AI 深度分析.mhtml`. The page does not define an HTTP API, authentication scheme, multipart upload endpoint, or polling endpoint, so this integration intentionally uses the documented stdin/stdout process contract.
+
 Model files live in a dedicated `Models` directory — source: `Xdows-Model-Invoker\Models\`, build output: `Models\` next to `Xdows-Model-Invoker.dll`. The invoker looks there first and falls back to the assembly directory for pre-existing deployments. Models are copied to the output directory (`PreserveNewest`); they are no longer embedded in the assembly, so the dll stays small and the model set is shipped alongside it.
 
 - Standard: `Models\Xdows-Model.onnx`

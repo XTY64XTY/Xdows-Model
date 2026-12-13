@@ -1,13 +1,13 @@
 {
   "SchemaVersion": 1,
   "ModelMode": "Standard",
-  "RecommendedThreshold": 66.30673217773438,
+  "RecommendedThreshold": 72.38008117675781,
   "SelectionMethod": "\u4EE3\u4EF7\u654F\u611F\uFF081 \u8BEF\u62A5 = 2.65 \u6F0F\u62A5\uFF09",
   "FalsePositiveCostRatio": 2.65,
-  "FalseNegative": 411,
+  "FalseNegative": 459,
   "FalsePositive": 138,
-  "TruePositiveRate": 0.962919523637676,
-  "FalsePositiveRate": 0.008315757758360952,
-  "EvaluatedSamples": 27679,
-  "GeneratedAt": "2026-10-02 00:07:18"
+  "TruePositiveRate": 0.9585889570552147,
+  "FalsePositiveRate": 0.007607916643695904,
+  "EvaluatedSamples": 29223,
+  "GeneratedAt": "2026-12-13 01:44:43"
 }

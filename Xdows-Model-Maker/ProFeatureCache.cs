@@ -8,7 +8,7 @@ internal sealed class ProFeatureCache
 {
     private readonly List<ProFeatureCacheEntry> _entries;
 
-    private ProFeatureCache(List<ProFeatureCacheEntry> entries, int failedCount, TimeSpan elapsed)
+    public ProFeatureCache(List<ProFeatureCacheEntry> entries, int failedCount, TimeSpan elapsed)
     {
         _entries = entries;
         FailedCount = failedCount;

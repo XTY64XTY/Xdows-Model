@@ -1,5 +1,6 @@
 using Microsoft.ML;
 using Microsoft.ML.Data;
+using System.Diagnostics;
 using Xdows_Model_Config;
 using Xdows_Model_Invoker;
 
@@ -68,7 +69,19 @@ public class ModelTrainer
             return null;
         }
 
-        var featureCache = ProFeatureCache.Build(fileData);
+        Stopwatch cacheStopwatch = Stopwatch.StartNew();
+        var cacheStore = new ProFeatureCacheStore(_config.FeatureCacheFolder);
+        IReadOnlyList<ProFeatureCacheEntry> cachedEntries = cacheStore.LoadForTraining(
+            fileData,
+            out int extractedFeatureCount,
+            out int reusedFeatureCount);
+        var featureCache = new ProFeatureCache(
+            cachedEntries.ToList(),
+            fileData.Count - cachedEntries.Count,
+            TimeSpan.Zero);
+        cacheStopwatch.Stop();
+        Console.WriteLine($"  Pro 特征缓存：复用 {reusedFeatureCount}，新提取 {extractedFeatureCount}，有效 {cachedEntries.Count}");
+        Console.WriteLine($"  Pro 特征缓存加载耗时：{cacheStopwatch.Elapsed.TotalSeconds:F1}s");
         if (_proTrainingCancelled)
         {
             Console.WriteLine("Pro 训练已取消。");
@@ -85,7 +98,10 @@ public class ModelTrainer
         Console.WriteLine($"\n正在保存 Pro 模型...");
         try
         {
+            Stopwatch exportStopwatch = Stopwatch.StartNew();
             result.SaveArtifacts(_mlContext, modelPath, onnxPath, _config.ProThreshold);
+            exportStopwatch.Stop();
+            Console.WriteLine($"  Pro 模型保存与导出耗时：{exportStopwatch.Elapsed.TotalSeconds:F1}s");
             Console.WriteLine($"Pro 融合模型和 {ProBranches.All.Count} 个分支模型已保存至: {Path.GetDirectoryName(modelPath)}");
         }
         catch (Exception ex)

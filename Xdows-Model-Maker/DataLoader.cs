@@ -11,6 +11,7 @@ public enum DataLoadMode
     FlashOnly,
     Both,
     ProOnly,
+    ProMetadataOnly,
     All
 }
 
@@ -119,6 +120,22 @@ public class DataLoader
                 Label = isBlack
             };
 
+            if (_currentMode == DataLoadMode.ProMetadataOnly)
+            {
+                results[index] = fileData;
+                int metadataLoaded = Interlocked.Increment(ref _loadedCount);
+                int metadataProgressInterval = Math.Max(100, totalFiles / 100);
+                if (metadataLoaded % metadataProgressInterval == 0 || metadataLoaded == totalFiles)
+                {
+                    lock (_lockObject)
+                    {
+                        string metadataLabel = isBlack ? "黑文件" : "白文件";
+                        Console.Write($"\r已加载{metadataLabel} ({metadataLoaded}/{totalFiles})");
+                    }
+                }
+                return;
+            }
+
             byte[] bytes = await File.ReadAllBytesAsync(file);
 
             // 内容哈希只在 Pro 数据加载模式下计算：Pro 训练需要它做重复样本去重，
@@ -133,6 +150,9 @@ public class DataLoader
                         fileData.ProFeaturesAttempted = true;
                         fileData.ProFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
                     }
+                    break;
+                case DataLoadMode.ProMetadataOnly:
+                    // Pro 训练会优先读取持久化特征缓存；这里只建立文件清单，不重复提取完整特征。
                     break;
                 case DataLoadMode.FlashOnly:
                     {

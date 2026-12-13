@@ -23,6 +23,12 @@ internal class Program
 
     private static void Main(string[] args)
     {
+        if (args.Length > 0 && args[0].Equals("--train-all", StringComparison.OrdinalIgnoreCase))
+        {
+            RunNonInteractiveTraining(args);
+            return;
+        }
+
         Console.WriteLine("================================================================");
         Console.WriteLine(@" __  __   _                      __  __           _      _ ");
         Console.WriteLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |");
@@ -42,6 +48,10 @@ internal class Program
             new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "", Type = MenuItemType.Header },
             new() { Text = "开始训练", Type = MenuItemType.Action },
+            new() { Text = "", Type = MenuItemType.Header },
+            new() { Text = "特征提取", Type = MenuItemType.Header },
+            new() { Text = "全量提取特征", Type = MenuItemType.Action },
+            new() { Text = "增量提取特征", Type = MenuItemType.Action },
             new() { Text = "", Type = MenuItemType.Header },
             new() { Text = "样本清洗", Type = MenuItemType.Header },
             new() { Text = "含Pro兼容性检查", Type = MenuItemType.Checkbox, IsChecked = false },
@@ -89,6 +99,13 @@ internal class Program
                                 ExecuteCleaning(config, menuItems);
                                 exitMenu = true;
                             }
+                            else if (item.Text == "全量提取特征" || item.Text == "增量提取特征")
+                            {
+                                var config = new TrainingConfig();
+                                ExecuteFeatureExtraction(config, item.Text == "增量提取特征");
+                                Console.WriteLine("\n按任意键返回主菜单...");
+                                Console.ReadKey();
+                            }
                             else if (item.Text == "复制产物到调用器")
                             {
                                 Console.WriteLine();
@@ -111,6 +128,24 @@ internal class Program
 
         Console.WriteLine("\n按任意键退出...");
         Console.ReadKey();
+    }
+
+    private static void RunNonInteractiveTraining(string[] args)
+    {
+        var config = new TrainingConfig();
+        if (args.Length > 1)
+            config.FeatureCacheFolder = args[1];
+
+        var menuItems = new List<MenuItem>
+        {
+            new() { Text = "模型训练", Type = MenuItemType.Header },
+            new() { Text = "Flash 模型", Type = MenuItemType.Checkbox, IsChecked = true },
+            new() { Text = "Standard 模型", Type = MenuItemType.Checkbox, IsChecked = true },
+            new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = true }
+        };
+        ExecuteTraining(config, menuItems);
+        TrainingOutputCopier.CopyToInvokerSource();
+        Console.WriteLine("全量训练与产物复制流程结束。");
     }
 
     private static void ClearConsole()
@@ -215,17 +250,13 @@ internal class Program
             return;
         }
 
-        DataLoadMode mode;
-        if (trainFlash && trainStandard && trainPro)
-            mode = DataLoadMode.All;
-        else if (trainFlash && trainStandard)
-            mode = DataLoadMode.Both;
-        else if (trainFlash)
-            mode = DataLoadMode.FlashOnly;
-        else if (trainStandard)
-            mode = DataLoadMode.Standard;
-        else
-            mode = DataLoadMode.ProOnly;
+        DataLoadMode mode = trainStandard && trainFlash
+            ? DataLoadMode.Both
+            : trainStandard
+                ? DataLoadMode.Standard
+                : trainFlash
+                    ? DataLoadMode.FlashOnly
+                    : DataLoadMode.ProMetadataOnly;
 
         try
         {
@@ -319,9 +350,36 @@ internal class Program
         }
     }
 
+    private static void ExecuteFeatureExtraction(TrainingConfig config, bool incremental)
+    {
+        try
+        {
+            var store = new ProFeatureCacheStore(config.FeatureCacheFolder);
+            FeatureExtractionMode mode = incremental ? FeatureExtractionMode.Incremental : FeatureExtractionMode.Full;
+            Console.WriteLine(incremental
+                ? $"\n正在增量提取特征到：{config.FeatureCacheFolder}"
+                : $"\n正在全量提取特征到：{config.FeatureCacheFolder}");
+
+            FeatureExtractionSummary summary = store.Extract(mode, config.BlackFolder, config.WhiteFolder);
+            Console.WriteLine($"\n特征提取完成：所需 {summary.RequiredCount}，新提取 {summary.ExtractedCount}，" +
+                $"复用 {summary.ReusedCount}，移除 {summary.RemovedCount}，失败 {summary.FailedCount}，" +
+                $"耗时 {summary.Elapsed.TotalSeconds:F2}s");
+        }
+        catch (FeatureCacheCompatibilityException ex)
+        {
+            Console.WriteLine($"\n增量提取已中止：{ex.Message}");
+            Console.WriteLine("请返回主页面执行「全量提取特征」后再训练。");
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"\n特征提取失败：{ex.Message}");
+            Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+        }
+    }
+
     private static void ExecuteCleaning(TrainingConfig config, List<MenuItem> menuItems)
     {
-        bool proCheck = menuItems[8].IsChecked;
+        bool proCheck = menuItems[12].IsChecked;
 
         try
         {

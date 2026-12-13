@@ -84,6 +84,8 @@ foreach ($required in $requiredModels) {
 }
 
 $callerCandidates = @(
+    (Join-Path $repoRoot "Xdows-Model-Caller\bin\$Platform\$Configuration\net11.0-windows10.0.26100.0\Xdows-Model-Caller.exe"),
+    (Join-Path $repoRoot "Xdows-Model-Caller\bin\$Configuration\net11.0-windows10.0.26100.0\Xdows-Model-Caller.exe"),
     (Join-Path $repoRoot "Xdows-Model-Caller\bin\$Platform\$Configuration\net10.0-windows10.0.26100.0\Xdows-Model-Caller.exe"),
     (Join-Path $repoRoot "Xdows-Model-Caller\bin\$Configuration\net10.0-windows10.0.26100.0\Xdows-Model-Caller.exe"),
     (Join-Path $repoRoot "Xdows-Model-Caller\bin\$Platform\$Configuration\net10.0-windows\Xdows-Model-Caller.exe"),
