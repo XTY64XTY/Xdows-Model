@@ -22,10 +22,6 @@ Xdows-Model-Caller.exe
 
 Engine mode activates automatically when both stdin and stdout are redirected; `--engine` forces it and is only needed for manual console testing. In this mode stdout contains only BrewTotal NDJSON frames and nothing is written to stderr: startup failures are reported as `ERR_INITIALIZATION` frames with a non-zero exit code. The process emits an `engine_status.code=SUCCESS` ready frame, then accepts one JSON request per stdin line and writes one JSON response per line. Supported request fields are `task_info`, `target` (`LOCAL_PATH`), and `scan_options`; `target_info` is always returned in responses. Send `{"command":"EXIT"}` to stop the engine cleanly.
 
-The protocol follows the local BrewTotal specification saved in `BrewTotal 扫描矩阵开放平台 - 恶意文件分析、多引擎扫描、社区讨论与 AI 深度分析.mhtml`. The page does not define an HTTP API, authentication scheme, multipart upload endpoint, or polling endpoint, so this integration intentionally uses the documented stdin/stdout process contract.
-
-Model files live in a dedicated `Models` directory — source: `Xdows-Model-Invoker\Models\`, build output: `Models\` next to `Xdows-Model-Invoker.dll`. The invoker looks there first and falls back to the assembly directory for pre-existing deployments. Models are copied to the output directory (`PreserveNewest`); they are no longer embedded in the assembly, so the dll stays small and the model set is shipped alongside it.
-
 - Standard: `Models\Xdows-Model.onnx`
 - Flash: `Models\Xdows-Model-Flash.onnx`
 - Pro: `Models\Xdows-Model-Pro.onnx`, the five branch models `Models\Xdows-Model-Pro-{Standard,Flash,RawStat,Structural,ImportBehavior}.onnx`, and `Models\Xdows-Model-Pro.manifest.json`
