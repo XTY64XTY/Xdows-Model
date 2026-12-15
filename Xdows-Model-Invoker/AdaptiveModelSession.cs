@@ -6,31 +6,28 @@ namespace Xdows_Model_Invoker;
 public readonly record struct AdaptiveScanResult(ScanVerdict Verdict, float Probability, ModelMode FinalMode);
 
 /// <summary>
-/// Adaptive 三个分支模型的推荐阈值（Suspicious 区间下限），来自各自的 *.threshold.json 清单。
+/// Adaptive 使用的 Flash 与 Pro 推荐阈值（Suspicious 区间下限），来自各自的 *.threshold.json 清单。
 /// 固定阈值仍由 <see cref="TrainingConfig"/> 承载，二者分开。
 /// </summary>
-internal readonly record struct AdaptiveRecommendedThresholds(float Flash, float Standard, float Pro);
+internal readonly record struct AdaptiveRecommendedThresholds(float Flash, float Pro);
 
 public sealed class AdaptiveModelSession : IDisposable
 {
     private readonly InferenceSession _flashSession;
-    private readonly InferenceSession _standardSession;
     private readonly InferenceSession _proSession;
     private readonly ProEnsembleSession? _proEnsemble;
     private readonly int _proSingleModelDimension;
     private readonly TrainingConfig _config;
     private readonly AdaptiveRecommendedThresholds _recommended;
 
-    internal AdaptiveModelSession(string flashPath, string standardPath, string proPath, TrainingConfig config, AdaptiveRecommendedThresholds recommended)
+    internal AdaptiveModelSession(string flashPath, string proPath, TrainingConfig config, AdaptiveRecommendedThresholds recommended)
     {
         _config = config;
         _recommended = recommended;
         _flashSession = new InferenceSession(flashPath, ModelInvoker.CreateSessionOptions());
-        _standardSession = new InferenceSession(standardPath, ModelInvoker.CreateSessionOptions());
         _proSession = new InferenceSession(proPath, ModelInvoker.CreateSessionOptions());
 
         ValidateDimension(_flashSession, FeatureSchema.FlashFeatureCount, "Flash");
-        ValidateDimension(_standardSession, FeatureSchema.StandardFeatureCount, "Standard");
         int proDimension = ProEnsembleSession.ReadFeatureDimension(_proSession);
         if (proDimension is FeatureSchema.ProFusionFeatureCount or
             FeatureSchema.ProLegacyFusionFeatureCount)
@@ -72,15 +69,8 @@ public sealed class AdaptiveModelSession : IDisposable
         if (!FeatureExtractor.IsPeFile(bytes))
             throw new NotSupportedException("不支持该文件类型");
 
+        // Standard 特征仍作为 Pro 混合输入的一部分，但不再加载或执行独立 Standard 模型。
         float[] standardFeatures = FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
-        float standardProbability = ModelInvoker.RunProbability(
-            _standardSession,
-            standardFeatures,
-            FeatureSchema.StandardFeatureCount);
-        var standardDecision = AdaptiveDecisionPolicy.EvaluateIntermediate(standardProbability, _config.StandardThreshold);
-        if (standardDecision != AdaptiveIntermediateDecision.Escalate)
-            return CreateSafeResult(standardProbability, ModelMode.Standard);
-
         float[] proFeatures = AdaptiveFeatureComposer.ComposePro(bytes, standardFeatures, flashFeatures);
         float proProbability = _proEnsemble != null
             ? _proEnsemble.Predict(_proSession, proFeatures)
@@ -112,7 +102,6 @@ public sealed class AdaptiveModelSession : IDisposable
     {
         _proEnsemble?.Dispose();
         _proSession.Dispose();
-        _standardSession.Dispose();
         _flashSession.Dispose();
     }
 }

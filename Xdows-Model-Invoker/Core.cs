@@ -519,47 +519,41 @@ namespace Xdows_Model_Invoker
 
         public static AdaptiveModelSession CreateAdaptiveSession(string? modelDirectory = null, TrainingConfig? config = null)
         {
-            string standardPath;
             string flashPath;
             string proPath;
             if (string.IsNullOrWhiteSpace(modelDirectory))
             {
-                standardPath = EnsureModelAvailable(DefaultModelFileName);
                 flashPath = EnsureModelAvailable(DefaultFlashModelFileName);
                 proPath = EnsureModelAvailable(DefaultProModelFileName);
             }
             else
             {
-                standardPath = Path.Combine(modelDirectory, DefaultModelFileName);
                 flashPath = Path.Combine(modelDirectory, DefaultFlashModelFileName);
                 proPath = Path.Combine(modelDirectory, DefaultProModelFileName);
             }
             TrainingConfig effectiveConfig = config ?? new TrainingConfig();
             AdaptiveRecommendedThresholds recommended = new(
                 (float)effectiveConfig.FlashThreshold,
-                (float)effectiveConfig.StandardThreshold,
                 (float)effectiveConfig.ProThreshold);
             if (AutoThresholdSelection)
             {
-                recommended = ResolveRecommendedThresholds(effectiveConfig, standardPath, flashPath, proPath);
+                recommended = ResolveRecommendedThresholds(effectiveConfig, flashPath, proPath);
             }
 
-            return new AdaptiveModelSession(flashPath, standardPath, proPath, effectiveConfig, recommended);
+            return new AdaptiveModelSession(flashPath, proPath, effectiveConfig, recommended);
         }
 
         /// <summary>
-        /// Adaptive 会同时用到三个模型，因此按各自的清单分别解析推荐阈值。
+        /// Adaptive 使用 Flash 与 Pro，因此按各自的清单分别解析推荐阈值。
         /// 返回推荐阈值集，配置里的固定阈值保持不被覆盖。
         /// </summary>
         private static AdaptiveRecommendedThresholds ResolveRecommendedThresholds(
             TrainingConfig config,
-            string standardPath,
             string flashPath,
             string proPath)
         {
             return new AdaptiveRecommendedThresholds(
                 (float)ResolveManifestThreshold(flashPath, ModelMode.Flash, config.FlashThreshold),
-                (float)ResolveManifestThreshold(standardPath, ModelMode.Standard, config.StandardThreshold),
                 (float)ResolveManifestThreshold(proPath, ModelMode.Pro, config.ProThreshold));
         }
 

@@ -437,7 +437,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("底层直测模式（保留用于兼容、调试和模型对比）：");
         Console.WriteLine("  -s                  仅运行 Standard 模型");
         Console.WriteLine("  -p                  仅运行 Pro 模型；Adaptive 的末级模型");
-        Console.WriteLine("  Adaptive 会按需串联 Flash、Standard、Pro，不是第四个独立模型。");
+        Console.WriteLine("  Adaptive 会按需串联 Flash、Pro，不是第四个独立模型。");
         Console.WriteLine();
         Console.WriteLine("其他选项：");
         Console.WriteLine("  --model <路径>      指定模型文件；Adaptive 模式可指定模型目录");

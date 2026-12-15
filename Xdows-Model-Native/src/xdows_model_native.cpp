@@ -152,7 +152,6 @@ struct PeLayout
         std::array<std::unique_ptr<Ort::Session>, kProBranchCount> ProBranchSessions;
         int ProBranchCount = 0;
         std::unique_ptr<NativeSession> AdaptiveFlash;
-        std::unique_ptr<NativeSession> AdaptiveStandard;
         std::unique_ptr<NativeSession> AdaptivePro;
         std::array<int, kProBranchCount> ProBranchFeatureCounts{
             kStandardFeatureCount,
@@ -177,10 +176,6 @@ Options.SetIntraOpNumThreads(1);
                     XdowsModelNativeModeFlash,
                     kFlashFeatureCount,
                     directory / L"Xdows-Model-Flash.onnx");
-                AdaptiveStandard = std::make_unique<NativeSession>(
-                    XdowsModelNativeModeStandard,
-                    kStandardFeatureCount,
-                    directory / L"Xdows-Model.onnx");
                 // Pro 子会话的 FeatureCount 是融合模型输入维度（= 分支数），
                 // 这里只是构造初值，真实值由 Pro 子会话从融合模型元数据读取。
                 AdaptivePro = std::make_unique<NativeSession>(
@@ -2507,7 +2502,7 @@ Options.SetIntraOpNumThreads(1);
         case XdowsModelNativeModePro:
             return L"Xdows-Model-Pro.onnx";
         case XdowsModelNativeModeAdaptive:
-            return L"Xdows-Model.onnx";
+            return L"Xdows-Model-Pro.onnx";
         default:
             return L"Xdows-Model.onnx";
         }
@@ -2641,8 +2636,6 @@ Options.SetIntraOpNumThreads(1);
             return session->AdaptivePro->Thresholds.Fixed[index];
         if (mode == XdowsModelNativeModeFlash && session->AdaptiveFlash)
             return session->AdaptiveFlash->Thresholds.Fixed[index];
-        if (mode == XdowsModelNativeModeStandard && session->AdaptiveStandard)
-            return session->AdaptiveStandard->Thresholds.Fixed[index];
         return session->Thresholds.Fixed[index];
     }
 
@@ -2655,8 +2648,6 @@ Options.SetIntraOpNumThreads(1);
             return session->AdaptivePro->Thresholds.Recommended[index];
         if (mode == XdowsModelNativeModeFlash && session->AdaptiveFlash)
             return session->AdaptiveFlash->Thresholds.Recommended[index];
-        if (mode == XdowsModelNativeModeStandard && session->AdaptiveStandard)
-            return session->AdaptiveStandard->Thresholds.Recommended[index];
         return session->Thresholds.Recommended[index];
     }
 
@@ -2839,8 +2830,7 @@ Options.SetIntraOpNumThreads(1);
                      size_t totalSize,
                      float& probability, int& finalMode, std::wstring& error)
     {
-        if (session == nullptr || session->AdaptiveFlash == nullptr ||
-            session->AdaptiveStandard == nullptr || session->AdaptivePro == nullptr)
+        if (session == nullptr || session->AdaptiveFlash == nullptr || session->AdaptivePro == nullptr)
         {
             error = L"adaptive-session-not-ready";
             return false;
@@ -2865,14 +2855,6 @@ Options.SetIntraOpNumThreads(1);
 
         std::vector<float> standardFeatures;
         AppendStandardFeatures(bytes, standardFeatures);
-        if (!RunOnnx(session->AdaptiveStandard.get(), standardFeatures, probability, error))
-            return false;
-        if (probability <= 100.0f - FixedThresholdForMode(session, XdowsModelNativeModeStandard))
-        {
-            finalMode = XdowsModelNativeModeStandard;
-            return true;
-        }
-
         std::vector<float> features;
         features.reserve(kProHybridFeatureCount);
         features.insert(features.end(), standardFeatures.begin(), standardFeatures.end());

@@ -1,13 +1,13 @@
 {
   "SchemaVersion": 1,
   "ModelMode": "Flash",
-  "RecommendedThreshold": 57.69683837890625,
+  "RecommendedThreshold": 59.43893051147461,
   "SelectionMethod": "\u4EE3\u4EF7\u654F\u611F\uFF081 \u8BEF\u62A5 = 2.65 \u6F0F\u62A5\uFF09",
   "FalsePositiveCostRatio": 2.65,
-  "FalseNegative": 626,
-  "FalsePositive": 164,
-  "TruePositiveRate": 0.9435374763236223,
-  "FalsePositiveRate": 0.008907718211938516,
-  "EvaluatedSamples": 29498,
-  "GeneratedAt": "2026-12-13 01:44:57"
+  "FalseNegative": 751,
+  "FalsePositive": 205,
+  "TruePositiveRate": 0.9322630107332912,
+  "FalsePositiveRate": 0.010619010619010619,
+  "EvaluatedSamples": 30392,
+  "GeneratedAt": "2026-12-15 22:07:23"
 }

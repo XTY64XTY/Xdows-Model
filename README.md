@@ -9,7 +9,7 @@
 Native modes:
 
 - Recommended for routine use: Flash for a lightweight, lower-false-positive scan; Adaptive for staged scanning that balances detection and false positives.
-- Standard and Pro remain available as direct model modes for compatibility, debugging, and evaluation. Adaptive already uses Flash first, then Standard, and finally Pro when earlier stages cannot safely clear a file; these are implementation stages, not three additional user-facing presets.
+- Standard and Pro remain available as direct model modes for compatibility, debugging, and evaluation. Adaptive uses Flash first and Pro as the final decision when Flash cannot safely clear a file; these are implementation stages, not two additional user-facing presets.
 - The caller defaults to Flash both without arguments and in BrewTotal engine mode. Choose `-a` explicitly for the recommended balanced scan.
 
 ### BrewTotal engine protocol
