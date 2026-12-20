@@ -94,6 +94,7 @@ internal static class TrainingUiFixedLayoutSelfCheck
         TrainingUi.StageEnd("Pro", true, TimeSpan.FromSeconds(4));
         outcomes.Add(new TrainingModelOutcome("Pro", true, TimeSpan.FromSeconds(4), config.ProModelPath, config.ProOnnxPath));
         TrainingUi.Summary(outcomes, TimeSpan.FromSeconds(9), 100);
+        TrainingUi.WaitForKey("训练结束，按任意键退出...");
         Thread.Sleep(700); // 让系统占用采样至少重绘一次，确认定时器与日志渲染能共存
         TrainingUi.EndSession();
 
@@ -103,19 +104,17 @@ internal static class TrainingUiFixedLayoutSelfCheck
 
         string raw = File.ReadAllText(capturePath, Encoding.UTF8);
         string trailing = Check(raw, width, height);
-        string logPath = trailing[(Environment.NewLine.Length + LogHintPrefix.Length)..].TrimEnd('\r', '\n');
-        try
+        foreach (string path in Directory.Exists(Path.Combine(AppContext.BaseDirectory, "training-logs"))
+                     ? Directory.GetFiles(Path.Combine(AppContext.BaseDirectory, "training-logs"), "training-*.log")
+                     : Array.Empty<string>())
         {
-            File.Delete(logPath);
-        }
-        catch (IOException)
-        {
-            // 自检产生的归档日志清理失败不影响结论。
+            try { File.Delete(path); }
+            catch (IOException) { /* 自检日志清理失败不影响结论。 */ }
         }
         return $"PASS: 固定布局自检通过（{width}x{height}，{CountFrames(raw)} 帧）。原始输出：{capturePath}";
     }
 
-    /// <returns>恢复光标之后写到控制台的文本（应只有一行日志归档提示）。</returns>
+    /// <returns>恢复光标之后写到控制台的文本（通常为空；日志路径已在训练输出区域显示）。</returns>
     private static string Check(string raw, int width, int height)
     {
         string trailing = CheckTeardown(raw, minFrames: 3);
@@ -130,8 +129,8 @@ internal static class TrainingUiFixedLayoutSelfCheck
         foreach (string expected in new[]
                  {
                      "训练摘要", "✓ Standard", "✗ Flash", "✓ Pro", "本阶段", "00:04",
-                     "来自训练器的普通日志行", "示例：没有有效的训练数据",
-                     "ML.NET 模型已保存至: ", "Xdows-Model.zip"
+                     "来自训练器的普通日志行", "示例：没有有效的训练数据", "训练结束，按任意键退出...",
+                     "训练日志已保存至: …\\training-logs\\training-", "training-202"
                  })
         {
             if (!plain.Contains(expected))
@@ -139,6 +138,8 @@ internal static class TrainingUiFixedLayoutSelfCheck
         }
         if (plain.Contains("提取进度"))
             throw new InvalidOperationException("收尾帧里残留了已结束的进度行。");
+        if (plain.Contains(@"D:\Code\Xdows-Model\Xdows-Model-Maker\training-logs", StringComparison.OrdinalIgnoreCase))
+            throw new InvalidOperationException("日志提示仍然显示了完整目录路径。");
 
         // 4. 行结构：地址 1..height 连续；内容行与底线的显示宽度都正好等于窗口宽度，右边框才不会错位。
         MatchCollection rows = Regex.Matches(finalFrame, @"\x1b\[(\d+);1H\x1b\[K");
@@ -174,13 +175,8 @@ internal static class TrainingUiFixedLayoutSelfCheck
         if (raw.IndexOf(RestoreCursor, StringComparison.Ordinal) != restoreIndex)
             throw new InvalidOperationException("恢复光标序列出现了多次，说明会话中途退化或重复收尾。");
         string trailing = raw[(restoreIndex + RestoreCursor.Length)..];
-        if (!trailing.StartsWith(Environment.NewLine + LogHintPrefix, StringComparison.Ordinal) ||
-            !trailing.EndsWith(Environment.NewLine, StringComparison.Ordinal) ||
-            trailing.Count('\n') != 2)
-        {
-            throw new InvalidOperationException(
-                $"EndSession 之后应有且只有一行日志归档提示，实际：{Escaped(trailing)}");
-        }
+        if (trailing != Environment.NewLine)
+            throw new InvalidOperationException($"EndSession 后不应再单独输出日志提示，实际：{Escaped(trailing)}");
 
         int frameStart = raw.LastIndexOf(FrameStart, restoreIndex, StringComparison.Ordinal);
         if (frameStart < 0)
@@ -199,11 +195,15 @@ internal static class TrainingUiFixedLayoutSelfCheck
     {
         string raw = File.ReadAllText(capturePath, Encoding.UTF8);
         string trailing = CheckTeardown(raw, minFrames: 1);
-        string logPath = trailing[(Environment.NewLine.Length + LogHintPrefix.Length)..].TrimEnd('\r', '\n');
-        string? archived = File.Exists(logPath) ? File.ReadAllText(logPath, Encoding.UTF8) : null;
+        string logDirectory = Path.Combine(AppContext.BaseDirectory, "training-logs");
+        string? logPath = Directory.Exists(logDirectory)
+            ? Directory.GetFiles(logDirectory, "training-*.log").OrderByDescending(File.GetLastWriteTimeUtc).FirstOrDefault()
+            : null;
+        string? archived = logPath != null && File.Exists(logPath) ? File.ReadAllText(logPath, Encoding.UTF8) : null;
         try
         {
-            File.Delete(logPath);
+            if (logPath != null)
+                File.Delete(logPath);
         }
         catch (IOException)
         {

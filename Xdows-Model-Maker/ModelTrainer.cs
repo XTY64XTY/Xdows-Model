@@ -526,7 +526,7 @@ public class ModelTrainer
         }
     }
 
-    public void PredictPro(ITransformer model, FileData fileData)
+    public string PredictPro(ITransformer model, FileData fileData)
     {
         if (_lastProTrainingResult == null)
             throw new InvalidOperationException("当前训练器中没有可用的 Pro Stacking 分支模型。");
@@ -553,7 +553,7 @@ public class ModelTrainer
             Features = branchScores,
             Label = fileData.Label
         });
-        PrintPrediction(fileData, prediction, _config.ProThreshold);
+        return FormatPrediction(fileData, prediction, _config.ProThreshold);
     }
 
     internal ITransformer TrainCore(List<FileData> fileData, string modelPath, string? onnxPath, bool flash)
@@ -923,7 +923,7 @@ public class ModelTrainer
         return (bestThreshold, bestMetrics ?? sweep.Compute(bestThreshold));
     }
 
-    public void Predict(ITransformer model, FileData fileData)
+    public string Predict(ITransformer model, FileData fileData)
     {
         var predictionEngine = _mlContext.Model.CreatePredictionEngine<BinaryTrainingData, BinaryModelPrediction>(model);
         float[] features = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
@@ -934,10 +934,10 @@ public class ModelTrainer
             Features = features,
             Label = fileData.Label
         });
-        PrintPrediction(fileData, prediction, _config.StandardThreshold);
+        return FormatPrediction(fileData, prediction, _config.StandardThreshold);
     }
 
-    public void PredictFlash(ITransformer model, FileData fileData)
+    public string PredictFlash(ITransformer model, FileData fileData)
     {
         var predictionEngine = _mlContext.Model.CreatePredictionEngine<FlashBinaryTrainingData, BinaryModelPrediction>(model);
         float[] flashFeatures = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
@@ -948,15 +948,31 @@ public class ModelTrainer
             Features = flashFeatures,
             Label = fileData.Label
         });
-        PrintPrediction(fileData, prediction, _config.FlashThreshold);
+        return FormatPrediction(fileData, prediction, _config.FlashThreshold);
     }
 
-    private static void PrintPrediction(FileData fileData, BinaryModelPrediction prediction, double threshold)
+    internal static string FormatPredictionForTest(
+        string filePath,
+        bool isMaliciousSample,
+        bool predictedMalicious,
+        float probability,
+        float score,
+        double threshold)
+    {
+        string fileName = Path.GetFileName(filePath);
+        if (fileName.Length == 64 && fileName.All(Uri.IsHexDigit))
+            fileName = $"{fileName[..8]}…{fileName[^8..]}";
+        else if (fileName.Length > 40)
+            fileName = $"{fileName[..18]}…{fileName[^18..]}";
+        return $"{(isMaliciousSample ? "黑" : "白")} {fileName}→{(predictedMalicious ? "黑" : "白")} {probability:P2}";
+    }
+
+    private static string FormatPrediction(FileData fileData, BinaryModelPrediction prediction, double threshold)
     {
         bool thresholdedLabel = prediction.Probability * 100 >= threshold;
-        Console.WriteLine(
-            $"{(fileData.Label ? "黑" : "白")} {Path.GetFileName(fileData.FilePath)} " +
-            $"预测={(thresholdedLabel ? "黑" : "白")}({prediction.Probability:P2}) 分数={prediction.Score:F4} 阈值 {threshold:F2}%");
+        return FormatPredictionForTest(
+            fileData.FilePath, fileData.Label, thresholdedLabel,
+            prediction.Probability, prediction.Score, threshold);
     }
 }
 

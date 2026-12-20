@@ -172,6 +172,12 @@ if (args.Length > 0 && args[0].Equals("--check-standard-missing-feature", String
     return;
 }
 
+if (args.Length > 0 && args[0].Equals("--check-training-ui-output", StringComparison.OrdinalIgnoreCase))
+{
+    TrainingUiArchitectureTests.Run();
+    return;
+}
+
 if (args.Length > 0 && args[0].Equals("--check-training-ui", StringComparison.OrdinalIgnoreCase))
 {
     // 需要真实控制台（固定布局）：stdout 被重定向时结论为 SKIP。第二个参数是原始输出的捕获文件，

@@ -430,7 +430,7 @@ internal class Program
                 // Standard / Flash 从 Pro 混合特征对应的切片派生，避免整份数据集重复提取。
                 if (trainPro && (trainStandard || trainFlash))
                     trainer.EnableSharedProFeatureSource();
-                var testSamples = data.Take(Math.Min(5, data.Count)).ToList();
+                var testSamples = SelectPredictionSamples(data);
                 var outcomes = new List<TrainingModelOutcome>();
                 var totalStopwatch = System.Diagnostics.Stopwatch.StartNew();
                 int stage = 0;
@@ -454,8 +454,7 @@ internal class Program
                         else
                         {
                             TrainingUi.Info("对部分样本进行预测测试:");
-                            foreach (var sample in testSamples)
-                                trainer.Predict(model, sample);
+                            WritePredictionPairs(testSamples, sample => trainer.Predict(model, sample));
                         }
                     }
                     catch (Exception ex)
@@ -491,8 +490,7 @@ internal class Program
                         else
                         {
                             TrainingUi.Info("对部分样本进行 Flash 预测测试:");
-                            foreach (var sample in testSamples)
-                                trainer.PredictFlash(flashModel, sample);
+                            WritePredictionPairs(testSamples, sample => trainer.PredictFlash(flashModel, sample));
                         }
                     }
                     catch (Exception ex)
@@ -532,8 +530,7 @@ internal class Program
                         else
                         {
                             TrainingUi.Info("对部分样本进行 Pro 预测测试:");
-                            foreach (var sample in testSamples)
-                                trainer.PredictPro(proModel, sample);
+                            WritePredictionPairs(testSamples, sample => trainer.PredictPro(proModel, sample));
                         }
                     }
                     catch (Exception ex)
@@ -556,6 +553,9 @@ internal class Program
 
                 totalStopwatch.Stop();
                 TrainingUi.Summary(outcomes, totalStopwatch.Elapsed, data.Count);
+                // 交互训练由界面驱动等待按键，提示留在训练输出区域并持续刷新。
+                if (commandLine == null)
+                    TrainingUi.WaitForKey("训练结束，按任意键退出...");
                 // 所有选中模型都成功才算训练成功：任一模型失败时产物可能缺失或过期。
                 return outcomes.Count == selectedModels.Count && outcomes.All(outcome => outcome.Succeeded);
             }
@@ -569,6 +569,19 @@ internal class Program
         {
             TrainingUi.EndSession();
         }
+    }
+
+    private static List<FileData> SelectPredictionSamples(IReadOnlyList<FileData> data)
+    {
+        return data.Where(file => file.Label).Take(2)
+            .Concat(data.Where(file => !file.Label).Take(2))
+            .ToList();
+    }
+
+    private static void WritePredictionPairs(IReadOnlyList<FileData> samples, Func<FileData, string> predict)
+    {
+        for (int index = 0; index < samples.Count; index += 2)
+            Console.WriteLine(string.Join("  |  ", samples.Skip(index).Take(2).Select(predict)));
     }
 
     private static void ExecuteCleaning(TrainingConfig config, List<MenuItem> menuItems)

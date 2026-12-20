@@ -11,6 +11,7 @@ internal static class TrainingUiArchitectureTests
         AssertStreamingOutputHasNoAnsi();
         AssertAnsiHelpers();
         AssertLogLineTruncation();
+        AssertPredictionFormatting();
         AssertZeroFailureIsNotError();
         AssertLogFileStripsAnsi();
         AssertSessionWritesLogFile();
@@ -39,6 +40,12 @@ internal static class TrainingUiArchitectureTests
         if (!plain.StartsWith("…") || plain.Contains("说明文字") || !plain.EndsWith(@"\Xdows-Model.zip"))
             throw new InvalidOperationException($"行首过长时应只保留路径尾部：{plain}。");
 
+        string logHint = TrainingUi.TruncateLogLine("训练日志已保存至: …\\training-logs\\training-20261220-070000.log", 48);
+        string logHintPlain = TrainingUi.StripAnsi(logHint);
+        if (TrainingUi.VisibleLength(logHint) > 48 || !logHintPlain.EndsWith("training-20261220-070000.log") ||
+            !logHintPlain.StartsWith("训练日志已保存至:"))
+            throw new InvalidOperationException($"长日志路径应优先保留说明和文件名：{logHintPlain}。");
+
         // 非路径行保持从头截断；未超宽的行原样返回。
         string text = new('a', 100);
         if (TrainingUi.StripAnsi(TrainingUi.TruncateLogLine(text, 10)) != "aaaaaaaaaa")
@@ -48,6 +55,31 @@ internal static class TrainingUiArchitectureTests
         string folder = "样本目录: C:\\" + new string('b', 60);
         if (!TrainingUi.StripAnsi(TrainingUi.TruncateLogLine(folder, 20)).StartsWith("样本目录: C:\\bbb"))
             throw new InvalidOperationException("没有扩展名的目录路径不属于文件路径，应保持从头截断。");
+    }
+
+    private static void AssertPredictionFormatting()
+    {
+        string hashName = new string('A', 64);
+        string prediction = ModelTrainer.FormatPredictionForTest(
+            Path.Combine(@"D:\samples", hashName), isMaliciousSample: true, predictedMalicious: true,
+            probability: 0.98765f, score: 2.5f, threshold: 95);
+        if (!prediction.StartsWith("黑 AAAAAAAA…AAAAAAAA", StringComparison.Ordinal) || prediction.Length > 100)
+            throw new InvalidOperationException($"预测输出没有将 SHA-256 文件名缩成头尾：{prediction}");
+        string longFileName = ModelTrainer.FormatPredictionForTest(
+            Path.Combine(@"D:\samples", new string('x', 100) + ".exe"), isMaliciousSample: false,
+            predictedMalicious: false, probability: 0.0123f, score: -1.5f, threshold: 95);
+        if (longFileName.Length > 100 || !longFileName.Contains("…", StringComparison.Ordinal) ||
+            !longFileName.EndsWith(".exe→白 1.23%", StringComparison.Ordinal))
+            throw new InvalidOperationException($"超长预测文件名没有缩略显示：{longFileName}");
+
+        string first = "黑 AAAAAAAA…AAAAAAAA→黑 98.77%";
+        string second = "白 sample.exe→白 1.23%";
+        string paired = TrainingUi.TruncateLogLine($"{first}  |  {second}", 80);
+        if (!paired.Contains("sample.exe", StringComparison.Ordinal))
+            throw new InvalidOperationException($"双样本预测行过宽时应优先显示行尾第二个文件名：{paired}");
+        string paddedPair = TrainingUi.TruncateLogLine($"{first}  |  {second}", 140);
+        if (!paddedPair.StartsWith(first, StringComparison.Ordinal) || !paddedPair.EndsWith(second, StringComparison.Ordinal))
+            throw new InvalidOperationException("双样本预测行未在同一行保留两条预测结果。");
     }
 
     private static void AssertZeroFailureIsNotError()

@@ -260,17 +260,27 @@ internal static class TrainingUi
             Console.SetOut(OriginalOut);
             Console.SetError(OriginalError);
             // 会话日志归档（流式模式同样生效）：此时摘要等收尾日志都已落入 LogLines。
-            string? logPath = WriteLogFile(Path.Combine(AppContext.BaseDirectory, "training-logs"));
+            string logDirectory = Path.Combine(AppContext.BaseDirectory, "training-logs");
+            string? logPath = WriteLogFile(logDirectory);
+            if (logPath != null)
+            {
+                AppendLogCore($"  {Slate}训练日志已保存至: {CompactDisplayPath(logPath)}{Reset}");
+                string? updatedLogPath = WriteLogFile(logDirectory);
+                if (updatedLogPath != null && !string.Equals(updatedLogPath, logPath, StringComparison.OrdinalIgnoreCase))
+                {
+                    try { File.Delete(logPath); }
+                    catch (IOException) { /* 旧版归档文件清理失败不影响会话结束。 */ }
+                    logPath = updatedLogPath;
+                }
+            }
             if (_fixedLayout)
             {
-                // 收尾帧同步绘制一次：被节流推迟的摘要等日志在这里全部落定。
+                // 收尾帧同步绘制一次：摘要、日志路径与按键提示均留在训练输出区域。
                 RenderCore(finalFrame: true);
                 _fixedLayout = false;
                 OriginalOut.Write("\x1b[0m\x1b[?25h");
                 OriginalOut.WriteLine();
             }
-            if (logPath != null)
-                OriginalOut.WriteLine($"训练日志已保存至: {logPath}");
             OriginalOut.Flush();
         }
     }
@@ -420,6 +430,21 @@ internal static class TrainingUi
         }
     }
 
+    public static void WaitForKey(string message)
+    {
+        AppendLog($"  {Amber}{message}{Reset}");
+        if (Console.IsInputRedirected || Console.IsOutputRedirected)
+            return;
+        try
+        {
+            Console.ReadKey(intercept: true);
+        }
+        catch (InvalidOperationException)
+        {
+            // 没有可读取的交互控制台时不阻止训练流程退出。
+        }
+    }
+
     public static void Success(string message) => AppendLog($"  {Green}✓ {message}{Reset}");
     public static void Warn(string message) => AppendLog($"  {Amber}! {message}{Reset}");
     public static void Error(string message) => AppendLog($"  {Red}✗ {message}{Reset}");
@@ -445,14 +470,20 @@ internal static class TrainingUi
                 {
                     if (outcome.Metrics is TrainingMetrics metrics)
                         AppendLogCore($"      AUC {metrics.Auc:P4}  TPR {metrics.TruePositiveRate:P4}  FPR {metrics.FalsePositiveRate:P4}  阈值 {metrics.Threshold:F2}%  代价 {metrics.Cost:F1}");
-                    AppendLogCore($"      {Slate}ML.NET{Reset} {Soft}{outcome.ModelPath}{Reset}");
-                    AppendLogCore($"      {Slate}ONNX  {Reset} {Soft}{outcome.OnnxPath}{Reset}");
+                    AppendLogCore($"      {Slate}ML.NET{Reset} {Soft}{CompactDisplayPath(outcome.ModelPath)}{Reset}");
+                    AppendLogCore($"      {Slate}ONNX  {Reset} {Soft}{CompactDisplayPath(outcome.OnnxPath)}{Reset}");
                 }
             }
             _currentStage = "全部完成";
             if (_fixedLayout)
                 Render();
         }
+    }
+
+    private static string CompactDisplayPath(string path)
+    {
+        string fileName = Path.GetFileName(path);
+        return string.IsNullOrEmpty(fileName) ? path : $"…{Path.DirectorySeparatorChar}{fileName}";
     }
 
     private static void AppendLog(string styledLine)
@@ -888,22 +919,25 @@ internal static class TrainingUi
         if (pathStart < 0)
             return TruncateAnsi(text, maxWidth);
 
-        // 行首说明最多占到让路径尾部还剩 8 列；再长就丢掉说明，只留路径尾部。
-        int tailBudget = maxWidth - 1 - VisibleLength(plain[..pathStart]);
-        bool keepHead = tailBudget >= 8;
-        if (!keepHead)
-            tailBudget = maxWidth - 1;
+        int fileNameStart = plain.LastIndexOfAny(PathSeparators) + 1;
+        string fileName = plain[fileNameStart..];
+        int fileNameWidth = VisibleLength(fileName);
+        int prefixWidth = VisibleLength(plain[..pathStart]);
+        bool keepHead = fileNameWidth + prefixWidth + 2 <= maxWidth;
+        int tailBudget = keepHead
+            ? Math.Max(fileNameWidth, maxWidth - prefixWidth - 2)
+            : Math.Max(fileNameWidth, maxWidth - 1);
 
         int tailStart = plain.Length;
-        for (int width = 0; tailStart > pathStart;)
+        int tailWidth = 0;
+        while (tailStart > pathStart)
         {
-            tailStart--;
-            width += IsWide(plain[tailStart]) ? 2 : 1;
-            if (width > tailBudget)
-            {
-                tailStart++;
+            int previous = tailStart - 1;
+            int charWidth = IsWide(plain[previous]) ? 2 : 1;
+            if (tailWidth + charWidth > tailBudget)
                 break;
-            }
+            tailWidth += charWidth;
+            tailStart = previous;
         }
 
         string head = keepHead ? ColorsBefore(text, pathStart) + plain[..pathStart] : string.Empty;
