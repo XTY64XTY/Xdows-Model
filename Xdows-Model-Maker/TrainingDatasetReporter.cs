@@ -17,7 +17,7 @@ internal static class TrainingDatasetReporter
         }
         int whiteCount = data.Count - blackCount;
 
-        Console.WriteLine("\n=== 训练数据基线报告 ===");
+        Console.WriteLine("=== 训练数据基线报告 ===");
         Console.WriteLine($"总样本: {data.Count}");
         Console.WriteLine($"黑样本: {blackCount} ({Ratio(blackCount, data.Count):P2})");
         Console.WriteLine($"白样本: {whiteCount} ({Ratio(whiteCount, data.Count):P2})");
@@ -38,7 +38,7 @@ internal static class TrainingDatasetReporter
         PrintDistribution("文件修改年份分布", lastWriteYears);
         PrintDistribution("PE 时间戳年份分布", peTimestampYears);
         PrintOldSampleWarning(peTimestampYears);
-        Console.WriteLine("========================\n");
+        Console.WriteLine("========================");
     }
 
     private static void PrintDistribution(string title, IEnumerable<int?> years)

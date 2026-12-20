@@ -14,7 +14,7 @@ internal static class ByteAnalysisHelper
             return false;
 
         int peOffset = BitConverter.ToInt32(bytes, 60);
-        if (peOffset + 4 > bytes.Length)
+        if (peOffset < 0 || peOffset + 4 > bytes.Length)
             return false;
 
         return bytes[peOffset] == 'P' && bytes[peOffset + 1] == 'E';
@@ -29,7 +29,7 @@ internal static class ByteAnalysisHelper
             return false;
 
         int peOffset = BitConverter.ToInt32(header.Slice(60, 4));
-        if (peOffset + 4 > header.Length)
+        if (peOffset < 0 || peOffset + 4 > header.Length)
             return false;
 
         return header[peOffset] == 'P' && header[peOffset + 1] == 'E';
@@ -299,7 +299,7 @@ internal static class ByteAnalysisHelper
                 if ((i + 1) % blockSize == 0 || i == bytes.Length - 1)
                 {
                     int currentBlockSize = i - blockStart + 1;
-                    double blockEntropyValue = ComputeEntropy(blockByteCounts, currentBlockSize);
+                    double blockEntropyValue = ComputeBlockEntropy(blockByteCounts, blockSize, currentBlockSize);
 
                     if (blockIdx == 0) firstBlockEntropy = blockEntropyValue;
                     if (blockIdx == numBlocks - 1) lastBlockEntropy = blockEntropyValue;
@@ -363,6 +363,44 @@ internal static class ByteAnalysisHelper
                 double p = (double)count / totalBytes;
                 entropy -= p * Math.Log2(p);
             }
+        }
+        return entropy;
+    }
+
+    // 定长块（256 或 4096 字节）的熵项 p * log2(p) 只取决于计数，按块大小预先用同一表达式算好查表。
+    private static readonly double[] EntropyTerms256 = CreateEntropyTerms(256);
+    private static readonly double[] EntropyTerms4096 = CreateEntropyTerms(4096);
+
+    private static double[] CreateEntropyTerms(int blockSize)
+    {
+        var terms = new double[blockSize + 1];
+        for (int count = 1; count <= blockSize; count++)
+        {
+            double p = (double)count / blockSize;
+            terms[count] = p * Math.Log2(p);
+        }
+        return terms;
+    }
+
+    /// <summary>
+    /// 块熵：块是满的（<paramref name="currentBlockSize"/> 等于定长 <paramref name="blockSize"/>，256 或 4096）时
+    /// 每一项直接查表，省掉每个块里上百次 log2；求和顺序与 <see cref="ComputeEntropy"/> 相同，结果逐位一致。
+    /// 不满的尾块或其它块大小原样走 <see cref="ComputeEntropy"/>。
+    /// </summary>
+    public static double ComputeBlockEntropy(Span<long> byteCounts, int blockSize, int currentBlockSize)
+    {
+        double[]? terms = currentBlockSize == blockSize
+            ? blockSize == 256 ? EntropyTerms256 : blockSize == 4096 ? EntropyTerms4096 : null
+            : null;
+        if (terms == null)
+            return ComputeEntropy(byteCounts, currentBlockSize);
+
+        double entropy = 0;
+        for (int i = 0; i < 256; i++)
+        {
+            long count = byteCounts[i];
+            if (count > 0)
+                entropy -= terms[count];
         }
         return entropy;
     }
@@ -461,7 +499,7 @@ internal static class ByteAnalysisHelper
         extendedAsciiRatio = (double)extendedAscii / totalBytes;
     }
 
-    public static void ComputeBlockEntropyStats(byte[] regionBytes, int blockSize, int maxRegionSize,
+    public static void ComputeBlockEntropyStats(ReadOnlySpan<byte> regionBytes, int blockSize, int maxRegionSize,
         out double minEntropy, out double maxEntropy, out double meanEntropy, out double variance)
     {
         minEntropy = double.MaxValue;
@@ -487,7 +525,7 @@ internal static class ByteAnalysisHelper
             for (int i = start; i < end; i++)
                 blockCounts[regionBytes[i]]++;
 
-            double blockEnt = ComputeEntropy(blockCounts, currentBlockSize);
+            double blockEnt = ComputeBlockEntropy(blockCounts, blockSize, currentBlockSize);
 
             if (blockEnt < minEntropy) minEntropy = blockEnt;
             if (blockEnt > maxEntropy) maxEntropy = blockEnt;
@@ -615,7 +653,7 @@ public class FeatureExtractor
         return features;
     }
 
-    internal static void ParsePeHeader(byte[] headerBytes, FileFeatures features)
+    internal static void ParsePeHeader(ReadOnlySpan<byte> headerBytes, FileFeatures features)
     {
         features.PeNumberOfSections = 0;
         features.PeTimeDateStamp = 0;
@@ -625,24 +663,24 @@ public class FeatureExtractor
 
         if (headerBytes.Length < 64) return;
 
-        int peOffset = BitConverter.ToInt32(headerBytes, 60);
+        int peOffset = BitConverter.ToInt32(headerBytes.Slice(60, 4));
         if (peOffset < 0 || peOffset + 24 > headerBytes.Length || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
             return;
 
-        features.PeNumberOfSections = BitConverter.ToInt16(headerBytes, peOffset + 6);
-        features.PeTimeDateStamp = BitConverter.ToUInt32(headerBytes, peOffset + 8);
-        features.PeCharacteristics = BitConverter.ToUInt16(headerBytes, peOffset + 22);
+        features.PeNumberOfSections = BitConverter.ToInt16(headerBytes.Slice(peOffset + 6, 2));
+        features.PeTimeDateStamp = BitConverter.ToUInt32(headerBytes.Slice(peOffset + 8, 4));
+        features.PeCharacteristics = BitConverter.ToUInt16(headerBytes.Slice(peOffset + 22, 2));
 
         int optHeaderOffset = peOffset + 24;
         if (optHeaderOffset + 2 > headerBytes.Length) return;
 
-        features.PeOptionalMagic = BitConverter.ToUInt16(headerBytes, optHeaderOffset);
+        features.PeOptionalMagic = BitConverter.ToUInt16(headerBytes.Slice(optHeaderOffset, 2));
 
         bool isPe32 = features.PeOptionalMagic == 0x10b;
         int sizeOfHeadersFieldOffset = isPe32 ? optHeaderOffset + 60 : optHeaderOffset + 84;
 
         if (sizeOfHeadersFieldOffset + 4 <= headerBytes.Length)
-            features.PeSizeOfHeaders = BitConverter.ToUInt32(headerBytes, sizeOfHeadersFieldOffset);
+            features.PeSizeOfHeaders = BitConverter.ToUInt32(headerBytes.Slice(sizeOfHeadersFieldOffset, 4));
     }
 
     public static bool IsPeFile(byte[] bytes) => ByteAnalysisHelper.IsPeFile(bytes);
@@ -722,8 +760,6 @@ public class FlashFileFeatures
             features[idx++] = ByteHistogram32[i];
 
         features[idx++] = (float)LowByteRatio;
-        features[idx++] = (float)PrintableAsciiRatio;
-        features[idx++] = (float)ExtendedAsciiRatio;
         features[idx++] = MaxNonZeroByteRun;
         features[idx++] = (float)MeanNonZeroRunLength;
 
@@ -772,8 +808,6 @@ public class FlashFileFeatures
             destination[idx++] = ByteHistogram32[i];
 
         destination[idx++] = (float)LowByteRatio;
-        destination[idx++] = (float)PrintableAsciiRatio;
-        destination[idx++] = (float)ExtendedAsciiRatio;
         destination[idx++] = MaxNonZeroByteRun;
         destination[idx++] = (float)MeanNonZeroRunLength;
 
@@ -803,20 +837,20 @@ public class FlashFeatureExtractor
 
     public static FlashFileFeatures ExtractFeatures(string filePath)
     {
-        var fileInfo = new FileInfo(filePath);
-        long fileSize = fileInfo.Length;
-
-        if (fileSize == 0)
-            return new FlashFileFeatures { FileSize = 0 };
-
-        if (fileSize < 64)
-            throw new NotSupportedException("文件过小，无法进行PE格式验证");
-
         byte[] headBuf, tailBuf;
         int headRead, tailRead;
 
         using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
         {
+            // 文件大小直接取自句柄：按路径另查一次元数据（FileInfo.Length）每次扫描都要做，在部分环境下要几十微秒。
+            long fileSize = fs.Length;
+
+            if (fileSize == 0)
+                return new FlashFileFeatures { FileSize = 0 };
+
+            if (fileSize < 64)
+                throw new NotSupportedException("文件过小，无法进行PE格式验证");
+
             headBuf = new byte[(int)Math.Min(fileSize, FlashRegionSize)];
             headRead = fs.Read(headBuf, 0, headBuf.Length);
             if (headRead < 64 || !ByteAnalysisHelper.IsPeFileHeader(headBuf.AsSpan(0, headRead)))
@@ -830,48 +864,43 @@ public class FlashFeatureExtractor
             }
             if (headRead < headBuf.Length) Array.Resize(ref headBuf, headRead);
 
-            tailBuf = new byte[(int)Math.Min(fileSize, FlashRegionSize)];
-            long tailPos = Math.Max(0, fileSize - FlashRegionSize);
-            if (tailPos >= headRead)
+            // 文件不超过一个区域时尾部窗口就是整个文件：直接复用头缓冲，与 ExtractFromBytes 的传参一致。
+            if (fileSize <= FlashRegionSize)
+                return ExtractFromRegions(headBuf, headBuf, fileSize);
+
+            // 尾部窗口只有开头 BlockEntropyRegionSize 字节参与块熵统计，大文件不必读满整个区域。
+            tailBuf = new byte[BlockEntropyRegionSize];
+            long tailPos = fileSize - FlashRegionSize;
+            fs.Position = tailPos;
+            tailRead = fs.Read(tailBuf, 0, tailBuf.Length);
+            while (tailRead < tailBuf.Length)
             {
-                fs.Position = tailPos;
-                tailRead = fs.Read(tailBuf, 0, tailBuf.Length);
-                while (tailRead < tailBuf.Length)
-                {
-                    int read = fs.Read(tailBuf, tailRead, tailBuf.Length - tailRead);
-                    if (read == 0) break;
-                    tailRead += read;
-                }
-            }
-            else
-            {
-                int overlapStart = (int)tailPos;
-                int copyLen = Math.Min(headRead - overlapStart, tailBuf.Length);
-                Array.Copy(headBuf, overlapStart, tailBuf, 0, copyLen);
-                tailRead = copyLen;
+                int read = fs.Read(tailBuf, tailRead, tailBuf.Length - tailRead);
+                if (read == 0) break;
+                tailRead += read;
             }
             if (tailRead < tailBuf.Length) Array.Resize(ref tailBuf, tailRead);
-        }
 
-        return ExtractFromRegions(headBuf, tailBuf, fileSize);
+            return ExtractFromRegions(headBuf, tailBuf, fileSize);
+        }
     }
 
     public static async Task<FlashFileFeatures> ExtractFeaturesAsync(string filePath)
     {
-        var fileInfo = new FileInfo(filePath);
-        long fileSize = fileInfo.Length;
-
-        if (fileSize == 0)
-            return new FlashFileFeatures { FileSize = 0 };
-
-        if (fileSize < 64)
-            throw new NotSupportedException("文件过小，无法进行PE格式验证");
-
         byte[] headBuf, tailBuf;
         int headRead, tailRead;
 
         using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
         {
+            // 文件大小直接取自句柄：按路径另查一次元数据（FileInfo.Length）每次扫描都要做，在部分环境下要几十微秒。
+            long fileSize = fs.Length;
+
+            if (fileSize == 0)
+                return new FlashFileFeatures { FileSize = 0 };
+
+            if (fileSize < 64)
+                throw new NotSupportedException("文件过小，无法进行PE格式验证");
+
             headBuf = new byte[(int)Math.Min(fileSize, FlashRegionSize)];
             headRead = await fs.ReadAsync(headBuf, 0, headBuf.Length);
             if (headRead < 64 || !ByteAnalysisHelper.IsPeFileHeader(headBuf.AsSpan(0, headRead)))
@@ -885,30 +914,25 @@ public class FlashFeatureExtractor
             }
             if (headRead < headBuf.Length) Array.Resize(ref headBuf, headRead);
 
-            tailBuf = new byte[(int)Math.Min(fileSize, FlashRegionSize)];
-            long tailPos = Math.Max(0, fileSize - FlashRegionSize);
-            if (tailPos >= headRead)
+            // 文件不超过一个区域时尾部窗口就是整个文件：直接复用头缓冲，与 ExtractFromBytes 的传参一致。
+            if (fileSize <= FlashRegionSize)
+                return ExtractFromRegions(headBuf, headBuf, fileSize);
+
+            // 尾部窗口只有开头 BlockEntropyRegionSize 字节参与块熵统计，大文件不必读满整个区域。
+            tailBuf = new byte[BlockEntropyRegionSize];
+            long tailPos = fileSize - FlashRegionSize;
+            fs.Position = tailPos;
+            tailRead = await fs.ReadAsync(tailBuf, 0, tailBuf.Length);
+            while (tailRead < tailBuf.Length)
             {
-                fs.Position = tailPos;
-                tailRead = await fs.ReadAsync(tailBuf, 0, tailBuf.Length);
-                while (tailRead < tailBuf.Length)
-                {
-                    int read = await fs.ReadAsync(tailBuf, tailRead, tailBuf.Length - tailRead);
-                    if (read == 0) break;
-                    tailRead += read;
-                }
-            }
-            else
-            {
-                int overlapStart = (int)tailPos;
-                int copyLen = Math.Min(headRead - overlapStart, tailBuf.Length);
-                Array.Copy(headBuf, overlapStart, tailBuf, 0, copyLen);
-                tailRead = copyLen;
+                int read = await fs.ReadAsync(tailBuf, tailRead, tailBuf.Length - tailRead);
+                if (read == 0) break;
+                tailRead += read;
             }
             if (tailRead < tailBuf.Length) Array.Resize(ref tailBuf, tailRead);
-        }
 
-        return ExtractFromRegions(headBuf, tailBuf, fileSize);
+            return ExtractFromRegions(headBuf, tailBuf, fileSize);
+        }
     }
 
     public static FlashFileFeatures ExtractFromBytes(byte[] bytes)
@@ -1008,7 +1032,7 @@ public class FlashFeatureExtractor
         return features;
     }
 
-    internal static void ParsePeHeader(byte[] headerBytes, FlashFileFeatures features)
+    internal static void ParsePeHeader(ReadOnlySpan<byte> headerBytes, FlashFileFeatures features)
     {
         features.PeNumberOfSections = 0;
         features.PeTimeDateStamp = 0;
@@ -1018,24 +1042,24 @@ public class FlashFeatureExtractor
 
         if (headerBytes.Length < 64) return;
 
-        int peOffset = BitConverter.ToInt32(headerBytes, 60);
+        int peOffset = BitConverter.ToInt32(headerBytes.Slice(60, 4));
         if (peOffset < 0 || peOffset + 24 > headerBytes.Length || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
             return;
 
-        features.PeNumberOfSections = BitConverter.ToInt16(headerBytes, peOffset + 6);
-        features.PeTimeDateStamp = BitConverter.ToUInt32(headerBytes, peOffset + 8);
-        features.PeCharacteristics = BitConverter.ToUInt16(headerBytes, peOffset + 22);
+        features.PeNumberOfSections = BitConverter.ToInt16(headerBytes.Slice(peOffset + 6, 2));
+        features.PeTimeDateStamp = BitConverter.ToUInt32(headerBytes.Slice(peOffset + 8, 4));
+        features.PeCharacteristics = BitConverter.ToUInt16(headerBytes.Slice(peOffset + 22, 2));
 
         int optHeaderOffset = peOffset + 24;
         if (optHeaderOffset + 2 > headerBytes.Length) return;
 
-        features.PeOptionalMagic = BitConverter.ToUInt16(headerBytes, optHeaderOffset);
+        features.PeOptionalMagic = BitConverter.ToUInt16(headerBytes.Slice(optHeaderOffset, 2));
 
         bool isPe32 = features.PeOptionalMagic == 0x10b;
         int sizeOfHeadersFieldOffset = isPe32 ? optHeaderOffset + 60 : optHeaderOffset + 84;
 
         if (sizeOfHeadersFieldOffset + 4 <= headerBytes.Length)
-            features.PeSizeOfHeaders = BitConverter.ToUInt32(headerBytes, sizeOfHeadersFieldOffset);
+            features.PeSizeOfHeaders = BitConverter.ToUInt32(headerBytes.Slice(sizeOfHeadersFieldOffset, 4));
     }
 
     public static bool IsPeFile(byte[] bytes) => ByteAnalysisHelper.IsPeFile(bytes);
@@ -1152,8 +1176,6 @@ public class FileFeatures
         features[idx++] = (float)MeanZeroRunLength;
         features[idx++] = ZeroRunCount;
         features[idx++] = (float)LowByteRatio;
-        features[idx++] = (float)PrintableAsciiRatio;
-        features[idx++] = (float)ExtendedAsciiRatio;
         features[idx++] = MaxNonZeroByteRun;
         features[idx++] = (float)MeanNonZeroRunLength;
         features[idx++] = PeNumberOfSections;
@@ -1206,8 +1228,6 @@ public class FileFeatures
         destination[idx++] = (float)MeanZeroRunLength;
         destination[idx++] = ZeroRunCount;
         destination[idx++] = (float)LowByteRatio;
-        destination[idx++] = (float)PrintableAsciiRatio;
-        destination[idx++] = (float)ExtendedAsciiRatio;
         destination[idx++] = MaxNonZeroByteRun;
         destination[idx++] = (float)MeanNonZeroRunLength;
         destination[idx++] = PeNumberOfSections;
@@ -1396,18 +1416,39 @@ public static class ProHybridFeatureExtractor
 
         ComputeUnifiedStats(bytes,
             out RegionStats fullStats,
-            out RegionStats headStats, out int headLen,
-            out RegionStats tailStats, out int tailStart,
+            out RegionStats headStats, out int headLen, out int tailStart,
             out RegionStats rawHeadStats,
             out RegionStats rawMidStats,
             out RegionStats rawTailStats,
             out BlockEntropyResult blockEntropy);
 
-        BuildStandardFeatures(bytes, fullStats, blockEntropy).WriteTo(span.Slice(idx, FileFeatures.FeatureCount));
+        // Standard 与 Flash 的 head 块熵都是文件前 128KB，只算一次两边共用。
+        ByteAnalysisHelper.ComputeBlockEntropyStats(bytes, 4096, 128 * 1024,
+            out double headBlockEntropyMin, out double headBlockEntropyMax,
+            out double headBlockEntropyMean, out double headBlockEntropyVar);
+
+        BuildStandardFeatures(bytes, fullStats, blockEntropy,
+            headBlockEntropyMin, headBlockEntropyMax, headBlockEntropyMean, headBlockEntropyVar)
+            .WriteTo(span.Slice(idx, FileFeatures.FeatureCount));
         idx += FileFeatures.FeatureCount;
 
-        (byte[] headBytes, byte[] tailBytes) = GetHeadTailBytes(bytes, headLen, tailStart);
-        BuildFlashFeatures(headBytes, tailBytes, headStats, tailStats, bytes.Length).WriteTo(span.Slice(idx, FlashFileFeatures.FeatureCount));
+        // 头尾窗口直接引用整文件的切片，块熵只取各自前 128KB，不再拷贝 512KB 的 head/tail。
+        ReadOnlySpan<byte> headWindow = bytes.AsSpan(0, headLen);
+        double tailBlockEntropyMin = headBlockEntropyMin;
+        double tailBlockEntropyMax = headBlockEntropyMax;
+        double tailBlockEntropyMean = headBlockEntropyMean;
+        double tailBlockEntropyVar = headBlockEntropyVar;
+        if (bytes.Length > FlashFeatureExtractor.FlashRegionSize)
+        {
+            ReadOnlySpan<byte> tailWindow = bytes.AsSpan(tailStart, FlashFeatureExtractor.FlashRegionSize);
+            ByteAnalysisHelper.ComputeBlockEntropyStats(tailWindow, FlashFeatureExtractor.BlockEntropyBlockSize, FlashFeatureExtractor.BlockEntropyRegionSize,
+                out tailBlockEntropyMin, out tailBlockEntropyMax, out tailBlockEntropyMean, out tailBlockEntropyVar);
+        }
+
+        BuildFlashFeatures(headWindow, headStats, bytes.Length,
+            headBlockEntropyMin, headBlockEntropyMax, headBlockEntropyMean, headBlockEntropyVar,
+            tailBlockEntropyMin, tailBlockEntropyMax, tailBlockEntropyMean, tailBlockEntropyVar)
+            .WriteTo(span.Slice(idx, FlashFileFeatures.FeatureCount));
         idx += FlashFileFeatures.FeatureCount;
 
         BuildProRawStatFeatures(rawHeadStats, rawMidStats, rawTailStats, bytes.Length).WriteTo(span.Slice(idx, ProRawStatFeatures.TotalCount));
@@ -1504,8 +1545,7 @@ public static class ProHybridFeatureExtractor
 
     private static void ComputeUnifiedStats(byte[] bytes,
         out RegionStats fullStats,
-        out RegionStats headStats, out int headLen,
-        out RegionStats tailStats, out int tailStart,
+        out RegionStats headStats, out int headLen, out int tailStart,
         out RegionStats rawHeadStats,
         out RegionStats rawMidStats,
         out RegionStats rawTailStats,
@@ -1520,20 +1560,18 @@ public static class ProHybridFeatureExtractor
         int rawMidEnd = Math.Min(len, rawMidStart + ProRawStatFeatures.SectionSize);
         int rawTailStart = Math.Max(0, len - ProRawStatFeatures.SectionSize);
 
-        var counts = new long[6 * 256];
+        var counts = new long[5 * 256];
 
         fullStats = new RegionStats(counts, 0);
         headStats = new RegionStats(counts, 256);
-        tailStats = new RegionStats(counts, 512);
-        rawHeadStats = new RegionStats(counts, 768);
-        rawMidStats = new RegionStats(counts, 1024);
-        rawTailStats = new RegionStats(counts, 1280);
+        rawHeadStats = new RegionStats(counts, 512);
+        rawMidStats = new RegionStats(counts, 768);
+        rawTailStats = new RegionStats(counts, 1024);
 
         ReadOnlySpan<byte> clsSpan = ByteAnalysisHelper.ByteClass;
 
         int fullZeroRun = 0, fullNonZeroRun = 0;
         int headZeroRun = 0, headNonZeroRun = 0;
-        int tailZeroRun = 0, tailNonZeroRun = 0;
         int rawHeadZeroRun = 0, rawHeadNonZeroRun = 0;
         int rawMidZeroRun = 0, rawMidNonZeroRun = 0;
         int rawTailZeroRun = 0, rawTailNonZeroRun = 0;
@@ -1558,15 +1596,14 @@ public static class ProHybridFeatureExtractor
             int blockIdx = 0;
             int blockStart = 0;
 
-            Span<int> points = stackalloc int[8];
+            Span<int> points = stackalloc int[7];
             points[0] = 0;
             points[1] = rawHeadLen;
             points[2] = headLen;
             points[3] = rawMidStart;
             points[4] = rawMidEnd;
-            points[5] = tailStart;
-            points[6] = rawTailStart;
-            points[7] = len;
+            points[5] = rawTailStart;
+            points[6] = len;
             points.Sort();
 
             for (int seg = 0; seg < points.Length - 1; seg++)
@@ -1577,7 +1614,6 @@ public static class ProHybridFeatureExtractor
                     continue;
 
                 bool inHead = segStart < headLen && segEnd > 0;
-                bool inTail = segStart < len && segEnd > tailStart;
                 bool inRawHead = segStart < rawHeadLen && segEnd > 0;
                 bool inRawMid = segStart < rawMidEnd && segEnd > rawMidStart;
                 bool inRawTail = segStart < len && segEnd > rawTailStart;
@@ -1591,8 +1627,6 @@ public static class ProHybridFeatureExtractor
 
                     if (inHead)
                         UpdateRegion(headStats, b, cls, ref headZeroRun, ref headNonZeroRun);
-                    if (inTail)
-                        UpdateRegion(tailStats, b, cls, ref tailZeroRun, ref tailNonZeroRun);
                     if (inRawHead)
                         UpdateRegion(rawHeadStats, b, cls, ref rawHeadZeroRun, ref rawHeadNonZeroRun);
                     if (inRawMid)
@@ -1604,7 +1638,7 @@ public static class ProHybridFeatureExtractor
                     if ((i + 1) % blockSize == 0 || i == len - 1)
                     {
                         int currentBlockSize = i - blockStart + 1;
-                        double blockEntropyValue = ByteAnalysisHelper.ComputeEntropy(blockByteCounts, currentBlockSize);
+                        double blockEntropyValue = ByteAnalysisHelper.ComputeBlockEntropy(blockByteCounts, blockSize, currentBlockSize);
 
                         if (blockIdx == 0) firstBlockEntropy = blockEntropyValue;
                         if (blockIdx == numBlocks - 1) lastBlockEntropy = blockEntropyValue;
@@ -1645,27 +1679,13 @@ public static class ProHybridFeatureExtractor
 
         FinalizeRegion(fullStats, fullZeroRun, fullNonZeroRun);
         FinalizeRegion(headStats, headZeroRun, headNonZeroRun);
-        FinalizeRegion(tailStats, tailZeroRun, tailNonZeroRun);
         FinalizeRegion(rawHeadStats, rawHeadZeroRun, rawHeadNonZeroRun);
         FinalizeRegion(rawMidStats, rawMidZeroRun, rawMidNonZeroRun);
         FinalizeRegion(rawTailStats, rawTailZeroRun, rawTailNonZeroRun);
     }
 
-    private static (byte[] headBytes, byte[] tailBytes) GetHeadTailBytes(byte[] bytes, int headLen, int tailStart)
-    {
-        if (bytes.Length <= FlashFeatureExtractor.FlashRegionSize)
-            return (bytes, bytes);
-
-        var headBytes = new byte[FlashFeatureExtractor.FlashRegionSize];
-        Array.Copy(bytes, headBytes, FlashFeatureExtractor.FlashRegionSize);
-
-        var tailBytes = new byte[FlashFeatureExtractor.FlashRegionSize];
-        Array.Copy(bytes, tailStart, tailBytes, 0, FlashFeatureExtractor.FlashRegionSize);
-
-        return (headBytes, tailBytes);
-    }
-
-    private static FileFeatures BuildStandardFeatures(byte[] bytes, RegionStats stats, BlockEntropyResult blockEntropy)
+    private static FileFeatures BuildStandardFeatures(byte[] bytes, RegionStats stats, BlockEntropyResult blockEntropy,
+        double headBlockEntropyMin, double headBlockEntropyMax, double headBlockEntropyMean, double headBlockEntropyVar)
     {
         var features = new FileFeatures { FileSize = bytes.Length };
         if (bytes.Length == 0)
@@ -1721,10 +1741,6 @@ public static class ProHybridFeatureExtractor
         ByteAnalysisHelper.ComputeByteRangeRatios(byteCounts, length,
             out double lowByteRatio, out double printableAsciiRatio, out double extendedAsciiRatio);
 
-        ByteAnalysisHelper.ComputeBlockEntropyStats(bytes, 4096, 128 * 1024,
-            out double headBlockEntropyMin, out double headBlockEntropyMax,
-            out double headBlockEntropyMean, out double headBlockEntropyVar);
-
         features.MeanByteValue = meanByteValue;
         features.ByteValueVariance = byteValueVariance;
         features.ByteDistributionSkewness = skewness;
@@ -1747,7 +1763,9 @@ public static class ProHybridFeatureExtractor
         return features;
     }
 
-    private static FlashFileFeatures BuildFlashFeatures(byte[] headBytes, byte[] tailBytes, RegionStats headStats, RegionStats tailStats, long fileSize)
+    private static FlashFileFeatures BuildFlashFeatures(ReadOnlySpan<byte> headBytes, RegionStats headStats, long fileSize,
+        double headBlockEntropyMin, double headBlockEntropyMax, double headBlockEntropyMean, double headBlockEntropyVar,
+        double tailBlockEntropyMin, double tailBlockEntropyMax, double tailBlockEntropyMean, double tailBlockEntropyVar)
     {
         var features = new FlashFileFeatures { FileSize = fileSize };
 
@@ -1793,29 +1811,14 @@ public static class ProHybridFeatureExtractor
         features.MaxNonZeroByteRun = headStats.MaxNonZeroRun;
         features.MeanNonZeroRunLength = headStats.NonZeroRunCount > 0 ? (double)headStats.TotalNonZeroRunLength / headStats.NonZeroRunCount : 0;
 
-        ByteAnalysisHelper.ComputeBlockEntropyStats(headBytes, FlashFeatureExtractor.BlockEntropyBlockSize, FlashFeatureExtractor.BlockEntropyRegionSize,
-            out double hMin, out double hMax, out double hMean, out double hVar);
-        features.HeadBlockEntropyMin = hMin;
-        features.HeadBlockEntropyMax = hMax;
-        features.HeadBlockEntropyMean = hMean;
-        features.HeadBlockEntropyVar = hVar;
-
-        if (tailBytes.Length > 0 && !ReferenceEquals(tailBytes, headBytes))
-        {
-            ByteAnalysisHelper.ComputeBlockEntropyStats(tailBytes, FlashFeatureExtractor.BlockEntropyBlockSize, FlashFeatureExtractor.BlockEntropyRegionSize,
-                out double tMin, out double tMax, out double tMean, out double tVar);
-            features.TailBlockEntropyMin = tMin;
-            features.TailBlockEntropyMax = tMax;
-            features.TailBlockEntropyMean = tMean;
-            features.TailBlockEntropyVar = tVar;
-        }
-        else
-        {
-            features.TailBlockEntropyMin = hMin;
-            features.TailBlockEntropyMax = hMax;
-            features.TailBlockEntropyMean = hMean;
-            features.TailBlockEntropyVar = hVar;
-        }
+        features.HeadBlockEntropyMin = headBlockEntropyMin;
+        features.HeadBlockEntropyMax = headBlockEntropyMax;
+        features.HeadBlockEntropyMean = headBlockEntropyMean;
+        features.HeadBlockEntropyVar = headBlockEntropyVar;
+        features.TailBlockEntropyMin = tailBlockEntropyMin;
+        features.TailBlockEntropyMax = tailBlockEntropyMax;
+        features.TailBlockEntropyMean = tailBlockEntropyMean;
+        features.TailBlockEntropyVar = tailBlockEntropyVar;
 
         FlashFeatureExtractor.ParsePeHeader(headBytes, features);
 

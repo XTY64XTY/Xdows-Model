@@ -22,10 +22,6 @@ public static class ProBranches
     /// <summary>当前 Schema 的全部分支，顺序与融合特征向量一致。</summary>
     public static IReadOnlyList<ProBranch> All { get; } = (ProBranch[])Enum.GetValues(typeof(ProBranch));
 
-    /// <summary>旧版（Schema Version 2）四分支集合，用于无 Manifest 旧模型的兼容加载。</summary>
-    public static IReadOnlyList<ProBranch> Legacy { get; } =
-        new[] { ProBranch.Standard, ProBranch.Flash, ProBranch.RawStat, ProBranch.Structural };
-
     public static int FeatureCount(ProBranch branch) => branch switch
     {
         ProBranch.Standard => FeatureSchema.StandardFeatureCount,

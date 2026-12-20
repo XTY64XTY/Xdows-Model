@@ -42,33 +42,37 @@ public class DataLoader
         if (Directory.Exists(blackFolder))
         {
             var blackFiles = Directory.GetFiles(blackFolder);
+            if (TrainingUi.IsSessionActive)
+                TrainingUi.LoadingProgress(isBlack: true, 0, blackFiles.Length);
             _loadedCount = 0;
             _failedCount = 0;
             var blackData = LoadFilesParallelAsync(blackFiles, true, enableParallelLoading).GetAwaiter().GetResult();
             data.AddRange(blackData);
-            Console.WriteLine($"\n黑文件加载完成，成功 {_loadedCount} 个，失败 {_failedCount} 个");
+            Console.WriteLine($"黑文件加载完成，成功 {_loadedCount} 个，失败 {_failedCount} 个");
         }
         else
         {
             Console.WriteLine($"黑文件目录不存在: {blackFolder}");
         }
 
-        Console.WriteLine($"\n正在加载白文件: {whiteFolder}");
+        Console.WriteLine($"正在加载白文件: {whiteFolder}");
         if (Directory.Exists(whiteFolder))
         {
             var whiteFiles = Directory.GetFiles(whiteFolder);
+            if (TrainingUi.IsSessionActive)
+                TrainingUi.LoadingProgress(isBlack: false, 0, whiteFiles.Length);
             _loadedCount = 0;
             _failedCount = 0;
             var whiteData = LoadFilesParallelAsync(whiteFiles, false, enableParallelLoading).GetAwaiter().GetResult();
             data.AddRange(whiteData);
-            Console.WriteLine($"\n白文件加载完成，成功 {_loadedCount} 个，失败 {_failedCount} 个");
+            Console.WriteLine($"白文件加载完成，成功 {_loadedCount} 个，失败 {_failedCount} 个");
         }
         else
         {
             Console.WriteLine($"白文件目录不存在: {whiteFolder}");
         }
 
-        Console.WriteLine($"\n数据加载完成，总共 {data.Count} 个文件");
+        Console.WriteLine($"数据加载完成，总共 {data.Count} 个文件");
         return data;
     }
 
@@ -99,7 +103,7 @@ public class DataLoader
 
         _loadingStopwatch.Stop();
         double filesPerSecond = totalFiles * 1000.0 / _loadingStopwatch.ElapsedMilliseconds;
-        Console.WriteLine($"\n并行加载耗时: {_loadingStopwatch.ElapsedMilliseconds} ms ({filesPerSecond:F2} 文件/秒)");
+        Console.WriteLine($"并行加载耗时: {_loadingStopwatch.ElapsedMilliseconds} ms ({filesPerSecond:F2} 文件/秒)");
 
         var loaded = new List<FileData>(results.Length);
         foreach (FileData? fileData in results)
@@ -129,8 +133,15 @@ public class DataLoader
                 {
                     lock (_lockObject)
                     {
-                        string metadataLabel = isBlack ? "黑文件" : "白文件";
-                        Console.Write($"\r已加载{metadataLabel} ({metadataLoaded}/{totalFiles})");
+                        if (TrainingUi.IsSessionActive)
+                        {
+                            TrainingUi.LoadingProgress(isBlack, metadataLoaded, totalFiles);
+                        }
+                        else
+                        {
+                            string metadataLabel = isBlack ? "黑文件" : "白文件";
+                            Console.Write($"\r已加载{metadataLabel} ({metadataLoaded}/{totalFiles})");
+                        }
                     }
                 }
                 return;
@@ -209,8 +220,15 @@ public class DataLoader
             {
                 lock (_lockObject)
                 {
-                    string label = isBlack ? "黑文件" : "白文件";
-                    Console.Write($"\r已加载{label} ({loadedCount}/{totalFiles})");
+                    if (TrainingUi.IsSessionActive)
+                    {
+                        TrainingUi.LoadingProgress(isBlack, loadedCount, totalFiles);
+                    }
+                    else
+                    {
+                        string label = isBlack ? "黑文件" : "白文件";
+                        Console.Write($"\r已加载{label} ({loadedCount}/{totalFiles})");
+                    }
                 }
             }
         }
@@ -219,7 +237,7 @@ public class DataLoader
             Interlocked.Increment(ref _failedCount);
             lock (_lockObject)
             {
-                Console.WriteLine($"\n加载失败 {Path.GetFileName(file)}: {ex.Message}");
+                Console.WriteLine($"加载失败 {Path.GetFileName(file)}: {ex.Message}");
             }
         }
     }
@@ -233,7 +251,7 @@ public class DataLoader
     {
         int totalDeleted = 0;
 
-        Console.WriteLine(proCheck ? "开始清洗非PE文件（含Pro兼容性检查）...\n" : "开始清洗非PE文件...\n");
+        Console.WriteLine(proCheck ? "开始清洗非PE文件（含Pro兼容性检查）..." : "开始清洗非PE文件...");
 
         if (Directory.Exists(blackFolder))
         {
@@ -248,7 +266,7 @@ public class DataLoader
 
         if (Directory.Exists(whiteFolder))
         {
-            Console.WriteLine($"\n正在清洗白文件目录: {whiteFolder}");
+            Console.WriteLine($"正在清洗白文件目录: {whiteFolder}");
             int deleted = CleanDirectory(whiteFolder, "白文件", proCheck, proBytesPerSection);
             totalDeleted += deleted;
         }
@@ -257,7 +275,7 @@ public class DataLoader
             Console.WriteLine($"白文件目录不存在: {whiteFolder}");
         }
 
-        Console.WriteLine($"\n=============================================");
+        Console.WriteLine($"=============================================");
         if (proCheck)
             Console.WriteLine($"  清洗完成！共删除 {totalDeleted} 个非PE或不兼容Pro的文件");
         else
@@ -313,7 +331,7 @@ public class DataLoader
         }
 
         string summaryLabel = proCheck ? "不兼容文件" : "非PE文件";
-        Console.WriteLine($"\n{folderName}目录清洗完成，删除 {deletedCount} 个{summaryLabel}");
+        Console.WriteLine($"{folderName}目录清洗完成，删除 {deletedCount} 个{summaryLabel}");
         return deletedCount;
     }
 }

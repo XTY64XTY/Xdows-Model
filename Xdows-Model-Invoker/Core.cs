@@ -1,3 +1,4 @@
+using System.Diagnostics;
 using Microsoft.ML.OnnxRuntime;
 using Microsoft.ML.OnnxRuntime.Tensors;
 using Xdows_Model_Config;
@@ -40,6 +41,33 @@ namespace Xdows_Model_Invoker
         /// 清单缺失或无效时回退到 <see cref="TrainingConfig"/> 中的固定阈值。
         /// </summary>
         public static bool AutoThresholdSelection { get; set; } = true;
+
+        /// <summary>
+        /// 可选的扫描阶段耗时观察者：<see cref="ScanFile(string)"/>（Adaptive 除外）每完成一次扫描就回调一次，
+        /// 参数依次为“特征提取（含文件 I/O）”与“推理”的耗时。只有基准工具会设置它；为 null 时扫描路径不做任何计时。
+        /// 静态且非线程安全，仅供串行基准使用。
+        /// </summary>
+        public static Action<TimeSpan, TimeSpan>? ScanPhaseObserver { get; set; }
+
+        private static Action<AdaptiveScanPhases>? _adaptiveScanPhaseObserver;
+
+        /// <summary>
+        /// 可选的 Adaptive 扫描阶段耗时观察者：会转交给当前（或之后创建的）<see cref="AdaptiveModelSession.PhaseObserver"/>。
+        /// 只有基准工具会设置它；为 null 时 Adaptive 路径不做任何计时。静态且非线程安全，仅供串行基准使用。
+        /// </summary>
+        public static Action<AdaptiveScanPhases>? AdaptiveScanPhaseObserver
+        {
+            get => _adaptiveScanPhaseObserver;
+            set
+            {
+                _adaptiveScanPhaseObserver = value;
+                lock (_initLock)
+                {
+                    if (_adaptiveSession != null)
+                        _adaptiveSession.PhaseObserver = value;
+                }
+            }
+        }
 
         /// <summary>
         /// 解析模型文件的完整路径。查找顺序由 <see cref="ModelLayout.ResolveExistingModelPath"/> 统一决定：
@@ -87,11 +115,29 @@ namespace Xdows_Model_Invoker
 
             InitializeFlash(modelPath);
 
-            byte[] bytes = File.ReadAllBytes(filePath);
-            if (!FeatureExtractor.IsPeFile(bytes))
-                throw new NotSupportedException("不支持该文件类型");
-            var features = FlashFeatureExtractor.ExtractFromBytes(bytes);
+            var features = ExtractFlashFeatures(filePath);
             return PredictWithInitializedModel(features.ToFloatArray());
+        }
+
+        /// <summary>
+        /// Flash 特征只依赖文件头尾区域，这里走 <see cref="FlashFeatureExtractor.ExtractFeatures(string)"/> 的分区读取，
+        /// 不整文件读入。成功路径上不额外按路径查询文件大小（这类元数据查询在部分环境下每次要几十微秒），
+        /// 所以空文件与不足 64 字节的文件改为按结果/异常区分，保持整文件读取时的异常类型与提示。
+        /// </summary>
+        private static FlashFileFeatures ExtractFlashFeatures(string filePath)
+        {
+            FlashFileFeatures features;
+            try
+            {
+                features = FlashFeatureExtractor.ExtractFeatures(filePath);
+            }
+            catch (NotSupportedException) when (new FileInfo(filePath).Length is > 0 and < 64)
+            {
+                throw new NotSupportedException("不支持该文件类型");
+            }
+
+            // 区域读取版提取器对空文件返回全零特征而不是抛错。
+            return features.FileSize == 0 ? throw new NotSupportedException("不支持该文件类型") : features;
         }
 
         public static (ScanVerdict verdict, float probability) ScanFilePro(string filePath, string modelPath)
@@ -152,6 +198,7 @@ namespace Xdows_Model_Invoker
                 AdaptiveModelSession adaptiveSession = CreateAdaptiveSession(
                     directoryKey.Length == 0 ? null : directoryKey,
                     _defaultConfig);
+                adaptiveSession.PhaseObserver = AdaptiveScanPhaseObserver;
 
                 lock (_initLock)
                 {
@@ -430,36 +477,50 @@ namespace Xdows_Model_Invoker
             if (_session == null)
                 throw new InvalidOperationException("ModelInvoker 没有初始化");
 
-            byte[] bytes = File.ReadAllBytes(filePath);
-            if (!FeatureExtractor.IsPeFile(bytes))
-                throw new NotSupportedException("不支持该文件类型");
+            Action<TimeSpan, TimeSpan>? phaseObserver = ScanPhaseObserver;
+            long scanStart = phaseObserver == null ? 0 : Stopwatch.GetTimestamp();
 
             float[] floatFeatures;
 
-            switch (_mode)
+            if (_mode == ModelMode.Flash)
             {
-                case ModelMode.Flash:
-                    var flashFeatures = FlashFeatureExtractor.ExtractFromBytes(bytes);
-                    floatFeatures = flashFeatures.ToFloatArray();
-                    break;
-                case ModelMode.Pro:
-                    var proFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes);
-                    floatFeatures = proFeatures.ToFloatArray();
-                    break;
-                default:
-                    var features = FeatureExtractor.ExtractFromBytes(bytes);
-                    floatFeatures = features.ToFloatArray();
-                    break;
+                // Flash 只需文件头尾区域：分区读取，不整文件读入（PE 校验在提取器里完成）。
+                var flashFeatures = ExtractFlashFeatures(filePath);
+                floatFeatures = flashFeatures.ToFloatArray();
+            }
+            else
+            {
+                byte[] bytes = File.ReadAllBytes(filePath);
+                if (!FeatureExtractor.IsPeFile(bytes))
+                    throw new NotSupportedException("不支持该文件类型");
+
+                switch (_mode)
+                {
+                    case ModelMode.Pro:
+                        var proFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes);
+                        floatFeatures = proFeatures.ToFloatArray();
+                        break;
+                    default:
+                        var features = FeatureExtractor.ExtractFromBytes(bytes);
+                        floatFeatures = features.ToFloatArray();
+                        break;
+                }
             }
 
-            return PredictWithInitializedModel(floatFeatures);
+            if (phaseObserver == null)
+                return PredictWithInitializedModel(floatFeatures);
+
+            long extracted = Stopwatch.GetTimestamp();
+            (ScanVerdict verdict, float probability) prediction = PredictWithInitializedModel(floatFeatures);
+            long finished = Stopwatch.GetTimestamp();
+            phaseObserver(Stopwatch.GetElapsedTime(scanStart, extracted), Stopwatch.GetElapsedTime(extracted, finished));
+            return prediction;
         }
 
         private static void ValidateProFeatureDimension()
         {
             int featureCount = GetProFeatureDimension();
-            if (featureCount is FeatureSchema.ProFusionFeatureCount or
-                FeatureSchema.ProLegacyFusionFeatureCount)
+              if (featureCount == FeatureSchema.ProFusionFeatureCount)
             {
                 if (string.IsNullOrEmpty(_loadedModelPath))
                     throw new InvalidOperationException("Pro 融合模型路径不可用。");
@@ -468,11 +529,10 @@ namespace Xdows_Model_Invoker
                 return;
             }
 
-            if (featureCount is not FeatureSchema.ProHybridFeatureCount and
-                not FeatureSchema.ProLegacyHybridFeatureCount)
+            if (featureCount != FeatureSchema.ProHybridFeatureCount)
             {
                 throw new InvalidOperationException(
-                    $"Pro 模型特征维度不匹配：当前模型为 {featureCount} 维，期望 {FeatureSchema.ProHybridFeatureCount} 维（新版五分支）或 {FeatureSchema.ProLegacyHybridFeatureCount} 维（旧版）。请重新训练并导出新的 Xdows-Model-Pro.onnx。");
+                    $"Pro 模型特征维度不匹配：当前模型为 {featureCount} 维，期望 {FeatureSchema.ProHybridFeatureCount} 维。请重新训练并导出新的 Xdows-Model-Pro.onnx。");
             }
         }
 
@@ -496,7 +556,11 @@ namespace Xdows_Model_Invoker
                 NamedOnnxValue.CreateFromTensor("Label", labelTensor)
             };
 
-            using var results = session.Run(inputs);
+            // 只请求 Probability.output，省掉其余四个输出（含 Features 的整份拷贝）的物化。
+            // ORT 对不在图里的输出名会直接抛异常：模型没有该输出时保持原有宽松行为（照旧取全部输出，概率按 0 处理）。
+            using var results = session.OutputNames.Contains("Probability.output")
+                ? session.Run(inputs, ["Probability.output"])
+                : session.Run(inputs);
 
             var probabilityOutput = results.FirstOrDefault(r => r.Name == "Probability.output");
 
@@ -504,8 +568,8 @@ namespace Xdows_Model_Invoker
 
             if (probabilityOutput != null)
             {
-                var probResult = probabilityOutput.AsEnumerable<float>().ToArray();
-                if (probResult.Length > 0) probability = probResult[0] * 100;
+                var probabilitySpan = probabilityOutput.AsTensor<float>().ToDenseTensor().Buffer.Span;
+                if (probabilitySpan.Length > 0) probability = probabilitySpan[0] * 100;
             }
 
             return probability;

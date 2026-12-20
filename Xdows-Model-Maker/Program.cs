@@ -1,3 +1,4 @@
+using Microsoft.ML;
 using Xdows_Model_Config;
 using Xdows_Model_Invoker;
 
@@ -23,35 +24,38 @@ internal class Program
 
     private static void Main(string[] args)
     {
-        if (args.Length > 0 && args[0].Equals("--train-all", StringComparison.OrdinalIgnoreCase))
+        // 必须在任何 Console 输出之前切换为 UTF-8，否则缓存的 TextWriter 会用旧代码页编码，
+        // 导致 █ / ░ 等块字符变成乱码；输出被重定向时同样要切换，否则 936 代码页下 ✓ ✗ ▶ 会变成 ?。
+        try
+        {
+            Console.OutputEncoding = System.Text.Encoding.UTF8;
+        }
+        catch
+        {
+            // 无法切换编码时按原有代码页输出。
+        }
+
+        // --train-all [featureCacheFolder] [--no-copy]：全量；--train <flash|standard|pro> [featureCacheFolder] [--no-copy]：单模型。
+        if (args.Length > 0 &&
+            (args[0].Equals("--train-all", StringComparison.OrdinalIgnoreCase) ||
+             args[0].Equals("--train", StringComparison.OrdinalIgnoreCase)))
         {
             RunNonInteractiveTraining(args);
             return;
         }
 
-        Console.WriteLine("================================================================");
-        Console.WriteLine(@" __  __   _                      __  __           _      _ ");
-        Console.WriteLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |");
-        Console.WriteLine(@"  \  // _` |/ _ \ \ /\ / / __|  | |\/| |/ _ \ / _` |/ _ \ |");
-        Console.WriteLine(@"  /  \ (_| | (_) \ V  V /\__ \  | |  | | (_) | (_| |  __/ |");
-        Console.WriteLine(@" /_/\_\__,_|\___/ \_/\_/ |___/  |_|  |_|\___/ \__,_|\___|_|");
-        Console.WriteLine("\n                                                  —— By Shiyi");
-        Console.WriteLine("================================================================");
+        DrawBanner();
 
-        Console.WriteLine("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n");
+        WriteColored("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n", ConsoleColor.DarkGray);
 
         var menuItems = new List<MenuItem>
         {
-            new() { Text = "模型训练", Type = MenuItemType.Header },
+            new() { Text = "特征训练", Type = MenuItemType.Header },
             new() { Text = "Flash 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "Standard 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "", Type = MenuItemType.Header },
             new() { Text = "开始训练", Type = MenuItemType.Action },
-            new() { Text = "", Type = MenuItemType.Header },
-            new() { Text = "特征提取", Type = MenuItemType.Header },
-            new() { Text = "全量提取特征", Type = MenuItemType.Action },
-            new() { Text = "增量提取特征", Type = MenuItemType.Action },
             new() { Text = "", Type = MenuItemType.Header },
             new() { Text = "样本清洗", Type = MenuItemType.Header },
             new() { Text = "含Pro兼容性检查", Type = MenuItemType.Checkbox, IsChecked = false },
@@ -99,13 +103,6 @@ internal class Program
                                 ExecuteCleaning(config, menuItems);
                                 exitMenu = true;
                             }
-                            else if (item.Text == "全量提取特征" || item.Text == "增量提取特征")
-                            {
-                                var config = new TrainingConfig();
-                                ExecuteFeatureExtraction(config, item.Text == "增量提取特征");
-                                Console.WriteLine("\n按任意键返回主菜单...");
-                                Console.ReadKey();
-                            }
                             else if (item.Text == "复制产物到调用器")
                             {
                                 Console.WriteLine();
@@ -130,22 +127,174 @@ internal class Program
         Console.ReadKey();
     }
 
+    private const string NonInteractiveUsage =
+        "用法: Xdows-Model-Maker --train <flash|standard|pro> [featureCacheFolder] [--no-copy]\n" +
+        "      Xdows-Model-Maker --train-all [featureCacheFolder] [--no-copy]";
+
+    /// <summary>非交互训练的解析结果。<see cref="Models"/> 里的名字与菜单项一致（Flash / Standard / Pro）。</summary>
+    internal sealed record NonInteractiveTrainingRequest(
+        IReadOnlyList<string> Models,
+        string? FeatureCacheFolder,
+        bool NoCopy);
+
     private static void RunNonInteractiveTraining(string[] args)
     {
-        var config = new TrainingConfig();
-        if (args.Length > 1)
-            config.FeatureCacheFolder = args[1];
-
-        var menuItems = new List<MenuItem>
+        NonInteractiveTrainingRequest? request = ParseNonInteractiveArguments(args, out string? argumentError);
+        if (request == null)
         {
-            new() { Text = "模型训练", Type = MenuItemType.Header },
-            new() { Text = "Flash 模型", Type = MenuItemType.Checkbox, IsChecked = true },
-            new() { Text = "Standard 模型", Type = MenuItemType.Checkbox, IsChecked = true },
-            new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = true }
-        };
-        ExecuteTraining(config, menuItems);
-        TrainingOutputCopier.CopyToInvokerSource();
-        Console.WriteLine("全量训练与产物复制流程结束。");
+            Console.WriteLine($"参数错误：{argumentError}");
+            Console.WriteLine(NonInteractiveUsage);
+            Environment.ExitCode = 1;
+            return;
+        }
+
+        var config = new TrainingConfig();
+        if (request.FeatureCacheFolder != null)
+            config.FeatureCacheFolder = request.FeatureCacheFolder;
+
+        var menuItems = new List<MenuItem> { new() { Text = "特征训练", Type = MenuItemType.Header } };
+        foreach (string model in request.Models)
+            menuItems.Add(new() { Text = model + " 模型", Type = MenuItemType.Checkbox, IsChecked = true });
+
+        // 训练失败或中途中断时不复制产物：否则会把过期/截断的模型覆盖进受版本管理的 Models 目录。
+        if (!ExecuteTraining(config, menuItems, DescribeNonInteractiveRequest(request, config)))
+        {
+            Environment.ExitCode = 1;
+            Console.WriteLine("训练未全部成功，已跳过产物复制。");
+            return;
+        }
+
+        // --no-copy：只训练并把产物留在训练输出目录，由调用方决定何时复制到受版本管理的 Models 目录。
+        if (request.NoCopy)
+            Console.WriteLine("已按 --no-copy 跳过产物复制。");
+        else
+            TrainingOutputCopier.CopyToInvokerSource();
+
+        string scope = request.Models.Count > 1 ? "全量" : request.Models[0] + " ";
+        Console.WriteLine($"{scope}训练{(request.NoCopy ? string.Empty : "与产物复制")}流程结束。");
+    }
+
+    /// <summary>
+    /// 解析 --train-all [featureCacheFolder] [--no-copy] 与 --train &lt;flash|standard|pro&gt; [featureCacheFolder] [--no-copy]。
+    /// 模型名未知、参数无法识别或特征缓存目录多于一个时返回 null，并在 <paramref name="error"/> 里给出原因。
+    /// </summary>
+    internal static NonInteractiveTrainingRequest? ParseNonInteractiveArguments(string[] args, out string? error)
+    {
+        error = null;
+        bool trainAll = args.Length > 0 && args[0].Equals("--train-all", StringComparison.OrdinalIgnoreCase);
+
+        string[] models;
+        if (trainAll)
+        {
+            models = ["Standard", "Flash", "Pro"];
+        }
+        else
+        {
+            string? name = args.Length > 1 ? args[1] : null;
+            models = name?.ToLowerInvariant() switch
+            {
+                "flash" => ["Flash"],
+                "standard" => ["Standard"],
+                "pro" => ["Pro"],
+                _ => []
+            };
+            if (models.Length == 0)
+            {
+                error = name == null ? "缺少模型名称。" : $"未知的模型名称: {name}";
+                return null;
+            }
+        }
+
+        string? featureCacheFolder = null;
+        bool noCopy = false;
+        for (int index = trainAll ? 1 : 2; index < args.Length; index++)
+        {
+            string argument = args[index];
+            if (argument.Equals("--no-copy", StringComparison.OrdinalIgnoreCase))
+                noCopy = true;
+            else if (argument.StartsWith("--", StringComparison.Ordinal) || featureCacheFolder != null)
+            {
+                error = $"无法识别的参数: {argument}";
+                return null;
+            }
+            else
+                featureCacheFolder = argument;
+        }
+
+        return new NonInteractiveTrainingRequest(models, featureCacheFolder, noCopy);
+    }
+
+    /// <summary>识别到的模式与参数：写进会话日志，便于事后核对这次训练是怎么触发的。</summary>
+    private static string DescribeNonInteractiveRequest(NonInteractiveTrainingRequest request, TrainingConfig config)
+    {
+        string mode = request.Models.Count > 1 ? "--train-all" : "--train";
+        return $"非交互训练: {mode}（{string.Join(" + ", request.Models)}），" +
+               $"特征缓存目录: {config.FeatureCacheFolder}，参数: {(request.NoCopy ? "--no-copy" : "无")}";
+    }
+
+    private static bool ColorsEnabled => !Console.IsOutputRedirected;
+
+    private static void WriteColored(string text, ConsoleColor color)
+    {
+        if (!ColorsEnabled)
+        {
+            Console.WriteLine(text);
+            return;
+        }
+
+        ConsoleColor previous = Console.ForegroundColor;
+        Console.ForegroundColor = color;
+        Console.WriteLine(text);
+        Console.ForegroundColor = previous;
+    }
+
+    private static void WriteMenuLine(string prefix, string text, ConsoleColor color, bool selected)
+    {
+        if (!ColorsEnabled)
+        {
+            Console.WriteLine($"{prefix}{text}");
+            return;
+        }
+
+        ConsoleColor previousForeground = Console.ForegroundColor;
+        ConsoleColor previousBackground = Console.BackgroundColor;
+        if (selected)
+        {
+            Console.BackgroundColor = ConsoleColor.DarkCyan;
+            Console.ForegroundColor = ConsoleColor.White;
+        }
+        else
+        {
+            Console.ForegroundColor = color;
+        }
+
+        Console.WriteLine($"{prefix}{text}");
+        Console.ForegroundColor = previousForeground;
+        Console.BackgroundColor = previousBackground;
+    }
+
+    private static void DrawBanner()
+    {
+        const string border = "================================================================";
+        WriteGradientLine(border, 0);
+        WriteGradientLine(@" __  __   _                      __  __           _      _ ", 1);
+        WriteGradientLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |", 2);
+        WriteGradientLine(@"  \  // _` |/ _ \ \ /\ / / __|  | |\/| |/ _ \ / _` |/ _ \ |", 3);
+        WriteGradientLine(@"  /  \ (_| | (_) \ V  V /\__ \  | |  | | (_) | (_| |  __/ |", 4);
+        WriteGradientLine(@" /_/\_\__,_|\___/ \_/\_/ |___/  |_|  |_|\___/ \__,_|\___|_|", 5);
+        WriteColored("\n                                                  —— By Shiyi", ConsoleColor.DarkGray);
+        WriteGradientLine(border, 6);
+    }
+
+    private static void WriteGradientLine(string text, int lineIndex)
+    {
+        if (!ColorsEnabled)
+        {
+            Console.WriteLine(text);
+            return;
+        }
+
+        Console.WriteLine(TrainingUi.GradientLine(text, lineIndex));
     }
 
     private static void ClearConsole()
@@ -175,15 +324,8 @@ internal class Program
         ClearConsole();
 
         // 重新绘制标题
-        Console.WriteLine("================================================================");
-        Console.WriteLine(@" __  __   _                      __  __           _      _ ");
-        Console.WriteLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |");
-        Console.WriteLine(@"  \  // _` |/ _ \ \ /\ / / __|  | |\/| |/ _ \ / _` |/ _ \ |");
-        Console.WriteLine(@"  /  \ (_| | (_) \ V  V /\__ \  | |  | | (_) | (_| |  __/ |");
-        Console.WriteLine(@" /_/\_\__,_|\___/ \_/\_/ |___/  |_|  |_|\___/ \__,_|\___|_|");
-        Console.WriteLine("\n                                                  —— By Shiyi");
-        Console.WriteLine("================================================================");
-        Console.WriteLine("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n");
+        DrawBanner();
+        WriteColored("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n", ConsoleColor.DarkGray);
 
         // 绘制菜单项
         for (int i = 0; i < items.Count; i++)
@@ -195,7 +337,7 @@ internal class Program
             {
                 if (!string.IsNullOrEmpty(item.Text))
                 {
-                    Console.WriteLine($"{item.Text}");
+                    WriteColored($"{item.Text}", ConsoleColor.Yellow);
                 }
                 else
                 {
@@ -204,14 +346,15 @@ internal class Program
             }
             else if (item.Type == MenuItemType.Checkbox)
             {
-                string checkbox = item.IsChecked ? "[x]" : "[ ]";
+                string checkbox = item.IsChecked ? "[√]" : "[ ]";
                 string prefix = isSelected ? "> " : "  ";
-                Console.WriteLine($"{prefix}{checkbox} {item.Text}");
+                ConsoleColor color = item.IsChecked ? ConsoleColor.Green : ConsoleColor.Gray;
+                WriteMenuLine(prefix, $"{checkbox} {item.Text}", color, isSelected);
             }
             else if (item.Type == MenuItemType.Action)
             {
                 string prefix = isSelected ? "> " : "  ";
-                Console.WriteLine($"{prefix}{item.Text}");
+                WriteMenuLine(prefix, item.Text, ConsoleColor.White, isSelected);
             }
         }
     }
@@ -238,148 +381,199 @@ internal class Program
         return index;
     }
 
-    private static void ExecuteTraining(TrainingConfig config, List<MenuItem> menuItems)
+    private static bool IsChecked(List<MenuItem> menuItems, string text)
     {
-        bool trainFlash = menuItems[1].IsChecked;
-        bool trainStandard = menuItems[2].IsChecked;
-        bool trainPro = menuItems[3].IsChecked;
+        foreach (var item in menuItems)
+        {
+            if (item.Type == MenuItemType.Checkbox && item.Text == text)
+                return item.IsChecked;
+        }
+        return false;
+    }
+
+    private static bool ExecuteTraining(TrainingConfig config, List<MenuItem> menuItems, string? commandLine = null)
+    {
+        bool trainFlash = IsChecked(menuItems, "Flash 模型");
+        bool trainStandard = IsChecked(menuItems, "Standard 模型");
+        bool trainPro = IsChecked(menuItems, "Pro 模型");
 
         if (!trainFlash && !trainStandard && !trainPro)
         {
             Console.WriteLine("\n请至少选择一个模型进行训练！");
-            return;
+            return false;
         }
 
-        DataLoadMode mode = trainStandard && trainFlash
-            ? DataLoadMode.Both
-            : trainStandard
-                ? DataLoadMode.Standard
-                : trainFlash
-                    ? DataLoadMode.FlashOnly
-                    : DataLoadMode.ProMetadataOnly;
+        // 特征统一由 ModelTrainer 按模型类型从持久化缓存加载/提取，数据加载阶段只建立样本清单。
+        DataLoadMode mode = DataLoadMode.ProMetadataOnly;
 
-        try
-        {
-            var data = DataLoader.LoadData(config, mode);
+        var selectedModels = new List<string>();
+        if (trainStandard) selectedModels.Add("Standard");
+        if (trainFlash) selectedModels.Add("Flash");
+        if (trainPro) selectedModels.Add("Pro");
 
-            if (!ValidateData(data))
-                return;
-
-            TrainingDatasetReporter.Print(data);
-
-            var trainer = new ModelTrainer(config);
-            var testSamples = data.Take(Math.Min(5, data.Count)).ToList();
-
-            if (trainStandard)
+            try
             {
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  开始训练 Standard 模型...");
-                Console.WriteLine("=============================================");
-                config.PrintStandardConfig();
-                var model = trainer.TrainModel(data);
+                TrainingUi.BeginSession();
+                TrainingUi.SessionHeader(selectedModels.ToArray(), config);
+                // 非交互模式把识别到的模式与参数写进会话日志；交互菜单没有命令行，不输出。
+                if (commandLine != null)
+                    Console.WriteLine(commandLine);
 
-                Console.WriteLine("\n对部分样本进行预测测试:");
-                foreach (var sample in testSamples)
-                    trainer.Predict(model, sample);
+                var data = DataLoader.LoadData(config, mode);
+                TrainingUi.LoadingCompleted(data.Count(file => file.Label), data.Count(file => !file.Label));
 
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  Standard 模型训练完成！");
-                Console.WriteLine($"  ML.NET 模型已保存至: {config.ModelPath}");
-                Console.WriteLine($"  ONNX 模型已保存至: {config.OnnxPath}");
-                Console.WriteLine("=============================================");
-            }
+                if (!ValidateData(data))
+                    return false;
 
-            if (trainFlash)
-            {
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  开始训练 Flash 模型...");
-                Console.WriteLine("=============================================");
-                config.PrintFlashConfig();
-                var flashModel = trainer.TrainFlashModel(data);
+                var trainer = new ModelTrainer(config);
+                // train-all（同时训练 Pro 与 Standard/Flash）：只构建一次 Pro 特征缓存，
+                // Standard / Flash 从 Pro 混合特征对应的切片派生，避免整份数据集重复提取。
+                if (trainPro && (trainStandard || trainFlash))
+                    trainer.EnableSharedProFeatureSource();
+                var testSamples = data.Take(Math.Min(5, data.Count)).ToList();
+                var outcomes = new List<TrainingModelOutcome>();
+                var totalStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                int stage = 0;
+                int stageCount = selectedModels.Count;
 
-                Console.WriteLine("\n对部分样本进行 Flash 预测测试:");
-                foreach (var sample in testSamples)
-                    trainer.PredictFlash(flashModel, sample);
-
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  Flash 模型训练完成！");
-                Console.WriteLine($"  Flash ML.NET 模型已保存至: {config.FlashModelPath}");
-                Console.WriteLine($"  Flash ONNX 模型已保存至: {config.FlashOnnxPath}");
-                Console.WriteLine("=============================================");
-            }
-
-            if (trainPro)
-            {
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  开始训练 Pro 混合特征模型...");
-                Console.WriteLine("=============================================");
-                config.PrintProConfig();
-
-                var proModel = trainer.TrainProModel(data);
-
-                if (proModel == null)
+                // 单个模型失败只结束该阶段（标记失败、记录结果），不中断其余模型。
+                if (trainStandard)
                 {
-                    Console.WriteLine("\nPro 模型训练失败，跳过预测测试。");
-                }
-                else
-                {
-                    Console.WriteLine("\n对部分样本进行 Pro 预测测试:");
-                    foreach (var sample in testSamples)
-                        trainer.PredictPro(proModel, sample);
+                    stage++;
+                    var stageStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                    TrainingUi.Stage("Standard", "训练 Standard 模型", stage, stageCount);
+                    ITransformer? model = null;
+                    string? failure = null;
+                    try
+                    {
+                        config.PrintStandardConfig();
+                        model = trainer.TrainModel(data);
+                        // TrainCore 没有有效数据时返回 null：不能直接拿去预测。
+                        if (model == null)
+                            TrainingUi.Error("Standard 模型训练失败，跳过预测测试。");
+                        else
+                        {
+                            TrainingUi.Info("对部分样本进行预测测试:");
+                            foreach (var sample in testSamples)
+                                trainer.Predict(model, sample);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex.Message;
+                        Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+                    }
+
+                    stageStopwatch.Stop();
+                    TrainingUi.StageEnd("Standard", model != null, stageStopwatch.Elapsed, failure);
+                    outcomes.Add(new TrainingModelOutcome(
+                        "Standard", model != null, stageStopwatch.Elapsed, config.ModelPath, config.OnnxPath, trainer.LastTrainingMetrics));
+                    if (model != null)
+                    {
+                        TrainingUi.Success($"ML.NET 模型已保存至: {config.ModelPath}");
+                        TrainingUi.Success($"ONNX 模型已保存至: {config.OnnxPath}");
+                    }
                 }
 
-                Console.WriteLine("\n=============================================");
-                Console.WriteLine("  Pro 模型训练完成！");
-                Console.WriteLine($"  Pro ML.NET 模型已保存至: {config.ProModelPath}");
-                Console.WriteLine($"  Pro ONNX 模型已保存至: {config.ProOnnxPath}");
-                Console.WriteLine($"  特征维度: {ProHybridFileFeatures.FeatureCount}");
-                Console.WriteLine("=============================================");
-            }
+                if (trainFlash)
+                {
+                    stage++;
+                    var stageStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                    TrainingUi.Stage("Flash", "训练 Flash 模型", stage, stageCount);
+                    ITransformer? flashModel = null;
+                    string? failure = null;
+                    try
+                    {
+                        config.PrintFlashConfig();
+                        flashModel = trainer.TrainFlashModel(data);
+                        if (flashModel == null)
+                            TrainingUi.Error("Flash 模型训练失败，跳过预测测试。");
+                        else
+                        {
+                            TrainingUi.Info("对部分样本进行 Flash 预测测试:");
+                            foreach (var sample in testSamples)
+                                trainer.PredictFlash(flashModel, sample);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex.Message;
+                        Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+                    }
 
-            if ((trainFlash && trainStandard) || trainPro || (trainFlash && trainStandard && trainPro))
-            {
-                Console.WriteLine("\n*********************************************");
-                Console.WriteLine("  所有模型训练完成！");
-                Console.WriteLine("*********************************************");
+                    stageStopwatch.Stop();
+                    TrainingUi.StageEnd("Flash", flashModel != null, stageStopwatch.Elapsed, failure);
+                    outcomes.Add(new TrainingModelOutcome(
+                        "Flash", flashModel != null, stageStopwatch.Elapsed, config.FlashModelPath, config.FlashOnnxPath, trainer.LastTrainingMetrics));
+                    if (flashModel != null)
+                    {
+                        TrainingUi.Success($"ML.NET 模型已保存至: {config.FlashModelPath}");
+                        TrainingUi.Success($"ONNX 模型已保存至: {config.FlashOnnxPath}");
+                    }
+                }
+
+                if (trainPro)
+                {
+                    stage++;
+                    var stageStopwatch = System.Diagnostics.Stopwatch.StartNew();
+                    TrainingUi.Stage("Pro", "训练 Pro 混合特征模型", stage, stageCount);
+                    ITransformer? proModel = null;
+                    string? failure = null;
+                    try
+                    {
+                        config.PrintProConfig();
+
+                        proModel = trainer.TrainProModel(data);
+
+                        if (proModel == null)
+                        {
+                            TrainingUi.Error("Pro 模型训练失败，跳过预测测试。");
+                        }
+                        else
+                        {
+                            TrainingUi.Info("对部分样本进行 Pro 预测测试:");
+                            foreach (var sample in testSamples)
+                                trainer.PredictPro(proModel, sample);
+                        }
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex.Message;
+                        Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+                    }
+
+                    stageStopwatch.Stop();
+                    TrainingUi.StageEnd("Pro", proModel != null, stageStopwatch.Elapsed, failure);
+                    if (proModel != null)
+                    {
+                        TrainingUi.Success($"ML.NET 模型已保存至: {config.ProModelPath}");
+                        TrainingUi.Success($"ONNX 模型已保存至: {config.ProOnnxPath}");
+                        TrainingUi.Success($"特征维度: {ProHybridFileFeatures.FeatureCount}");
+                    }
+                    outcomes.Add(new TrainingModelOutcome(
+                        "Pro", proModel != null, stageStopwatch.Elapsed, config.ProModelPath, config.ProOnnxPath, trainer.LastTrainingMetrics));
+                }
+
+                totalStopwatch.Stop();
+                TrainingUi.Summary(outcomes, totalStopwatch.Elapsed, data.Count);
+                // 所有选中模型都成功才算训练成功：任一模型失败时产物可能缺失或过期。
+                return outcomes.Count == selectedModels.Count && outcomes.All(outcome => outcome.Succeeded);
             }
-        }
         catch (Exception ex)
         {
-            Console.WriteLine($"\n发生错误: {ex.Message}");
+            TrainingUi.Error($"发生错误: {ex.Message}");
             Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+            return false;
         }
-    }
-
-    private static void ExecuteFeatureExtraction(TrainingConfig config, bool incremental)
-    {
-        try
+        finally
         {
-            var store = new ProFeatureCacheStore(config.FeatureCacheFolder);
-            FeatureExtractionMode mode = incremental ? FeatureExtractionMode.Incremental : FeatureExtractionMode.Full;
-            Console.WriteLine(incremental
-                ? $"\n正在增量提取特征到：{config.FeatureCacheFolder}"
-                : $"\n正在全量提取特征到：{config.FeatureCacheFolder}");
-
-            FeatureExtractionSummary summary = store.Extract(mode, config.BlackFolder, config.WhiteFolder);
-            Console.WriteLine($"\n特征提取完成：所需 {summary.RequiredCount}，新提取 {summary.ExtractedCount}，" +
-                $"复用 {summary.ReusedCount}，移除 {summary.RemovedCount}，失败 {summary.FailedCount}，" +
-                $"耗时 {summary.Elapsed.TotalSeconds:F2}s");
-        }
-        catch (FeatureCacheCompatibilityException ex)
-        {
-            Console.WriteLine($"\n增量提取已中止：{ex.Message}");
-            Console.WriteLine("请返回主页面执行「全量提取特征」后再训练。");
-        }
-        catch (Exception ex)
-        {
-            Console.WriteLine($"\n特征提取失败：{ex.Message}");
-            Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
+            TrainingUi.EndSession();
         }
     }
 
     private static void ExecuteCleaning(TrainingConfig config, List<MenuItem> menuItems)
     {
-        bool proCheck = menuItems[12].IsChecked;
+        bool proCheck = IsChecked(menuItems, "含Pro兼容性检查");
 
         try
         {
@@ -409,9 +603,7 @@ internal class Program
 
         var blackCount = data.Count(d => d.Label);
         var whiteCount = data.Count(d => !d.Label);
-        Console.WriteLine($"\n数据统计:");
-        Console.WriteLine($"黑文件数量: {blackCount}");
-        Console.WriteLine($"白文件数量: {whiteCount}");
+        Console.WriteLine($"\n数据统计：总数 {data.Count}，黑 {blackCount}，白 {whiteCount}");
 
         if (blackCount == 0 || whiteCount == 0)
         {

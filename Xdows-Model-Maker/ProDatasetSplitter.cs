@@ -190,7 +190,6 @@ internal static class ProDatasetReporter
         ProDatasetDiagnostics diagnostics = split.Diagnostics;
         IReadOnlyList<ProStackingSample> samples = split.Samples;
 
-        Console.WriteLine();
         Console.WriteLine("  === Pro 训练数据集切分 ===");
         Console.WriteLine($"  输入样本: {diagnostics.InputSampleCount}");
 
@@ -210,7 +209,6 @@ internal static class ProDatasetReporter
         Console.WriteLine($"  验证集: OOF {foldCount} 折（复用训练集样本，每折留出一部分做验证）");
         PrintDistribution("  测试集", split.TestIndices, samples);
         Console.WriteLine("  =========================");
-        Console.WriteLine();
     }
 
     private static void PrintDistribution(string label, IReadOnlyList<int> indices, IReadOnlyList<ProStackingSample> samples)

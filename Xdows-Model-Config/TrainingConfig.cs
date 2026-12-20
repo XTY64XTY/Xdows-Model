@@ -2,10 +2,19 @@ namespace Xdows_Model_Config;
 
 public static class FeatureSchema
 {
-    public const int Version = 3;
+    public const int Version = 4;
+
+    /// <summary>
+    /// 特征提取器实现的显式修订号，与描述布局的 <see cref="Version"/> 相互独立。
+    /// 只修改提取逻辑而维度/偏移不变时也必须递增此值；它参与持久化特征缓存的键
+    /// （见 FeatureCacheStore），旧缓存会因键不匹配而失效并重新提取，不会静默复用过期特征。
+    /// 修订号 1 对应引入该常量时的首版提取器，缓存键沿用旧格式，已有缓存继续命中。
+    /// </summary>
+    public const int ExtractorRevision = 1;
+
     public const int StandardFeatureCount = 299;
-    public const int FlashFeatureCount = 68;
-    public const int ProHybridFeatureCount = 5143;
+    public const int FlashFeatureCount = 66;
+    public const int ProHybridFeatureCount = 5141;
     public const int ProRawStatCount = 120;
     public const int ProStructuralCount = 32;
     public const int ProImportBehaviorCount = ImportHashConfig.DllHashDimensions + ImportHashConfig.ApiHashDimensions + ProImportStatsCount;
@@ -17,16 +26,6 @@ public static class FeatureSchema
     public const int ProStructuralOffset = ProRawStatOffset + ProRawStatCount;
     public const int ProImportBehaviorOffset = ProStructuralOffset + ProStructuralCount;
 
-    /// <summary>
-    /// 旧版（Schema Version 2）四分支 Pro 模型的混合特征维度。新特征是追加式布局，
-    /// 旧模型的偏移在新版中保持不变，推理端据此兼容旧产物。
-    /// </summary>
-    public const int ProLegacyHybridFeatureCount = 519;
-
-    /// <summary>
-    /// 旧版四分支 Pro 模型的融合输入维度（Standard/Flash/RawStat/Structural 四路概率）。
-    /// </summary>
-    public const int ProLegacyFusionFeatureCount = 4;
 }
 
 /// <summary>
@@ -189,7 +188,7 @@ public class TrainingConfig
 
     public void PrintStandardConfig()
     {
-        Console.WriteLine("\n=== Standard 模型配置 ===");
+        Console.WriteLine("=== Standard 模型配置 ===");
         Console.WriteLine($"学习率 (Learning Rate): {LearningRate}");
         Console.WriteLine($"叶子数 (Number of Leaves): {NumberOfLeaves}");
         Console.WriteLine($"最小叶节点样本数: {MinimumExampleCountPerLeaf}");
@@ -203,12 +202,12 @@ public class TrainingConfig
         Console.WriteLine($"判毒阈值: {StandardThreshold}%");
         Console.WriteLine($"随机种子: {RandomSeed}");
         PrintThreadingConfig();
-        Console.WriteLine("========================\n");
+        Console.WriteLine("========================");
     }
 
     public void PrintFlashConfig()
     {
-        Console.WriteLine("\n=== Flash 模型配置 ===");
+        Console.WriteLine("=== Flash 模型配置 ===");
         Console.WriteLine($"学习率 (Learning Rate): {FlashLearningRate}");
         Console.WriteLine($"叶子数 (Number of Leaves): {FlashNumberOfLeaves}");
         Console.WriteLine($"最小叶节点样本数: {FlashMinimumExampleCountPerLeaf}");
@@ -218,12 +217,12 @@ public class TrainingConfig
         Console.WriteLine($"最大树深度: {FlashMaximumTreeDepth}");
         Console.WriteLine($"判毒阈值: {FlashThreshold}%");
         PrintThreadingConfig();
-        Console.WriteLine("========================\n");
+        Console.WriteLine("========================");
     }
 
     public void PrintProConfig()
     {
-        Console.WriteLine("\n=== Pro 模型配置 ===");
+        Console.WriteLine("=== Pro 模型配置 ===");
         Console.WriteLine("训练算法: GBDT (LightGBM)");
         Console.WriteLine("架构: Standard / Flash / RawStat / PE结构 / 导入行为 五分支 + OOF逻辑回归融合");
         Console.WriteLine($"学习率 (Learning Rate): {ProLearningRate}");
@@ -240,9 +239,9 @@ public class TrainingConfig
         Console.WriteLine($"判毒阈值: {ProThreshold}%");
         Console.WriteLine($"Raw 统计特征: 3 段 × 40 维 = 120 维 (固定)");
         Console.WriteLine($"导入行为特征: DLL {ImportHashConfig.DllHashDimensions} + API {ImportHashConfig.ApiHashDimensions} + 统计 {FeatureSchema.ProImportStatsCount} 维 ({ImportHashConfig.Algorithm}, 种子 {ImportHashConfig.Seed})");
-        Console.WriteLine($"总特征维度: {FeatureSchema.ProHybridFeatureCount} (299 + 68 + 120 + 32 + {FeatureSchema.ProImportBehaviorCount})");
+        Console.WriteLine($"总特征维度: {FeatureSchema.ProHybridFeatureCount} (299 + 66 + 120 + 32 + {FeatureSchema.ProImportBehaviorCount})");
         Console.WriteLine($"外层切分方式: {(ProSplitMode == ProDatasetSplitMode.TimeOrdered ? "时间切分" : "分层随机切分")}，测试集比例: {ResolveProTestFraction():P2}");
         Console.WriteLine($"内容哈希去重: {ProDeduplicateByContentHash}");
-        Console.WriteLine("========================\n");
+        Console.WriteLine("========================");
     }
 }

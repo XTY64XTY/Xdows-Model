@@ -1,9 +1,9 @@
 {
   "SchemaVersion": 1,
   "ModelVersion": "2.0.0.0",
-  "FeatureSchemaVersion": 3,
-  "FeatureCount": 5143,
-  "FeatureHash": "2351cfec",
+  "FeatureSchemaVersion": 4,
+  "FeatureCount": 5141,
+  "FeatureHash": "cb6b8023",
   "FusionModelFileName": "Xdows-Model-Pro.onnx",
   "FusionInputCount": 5,
   "Branches": [
@@ -17,29 +17,29 @@
     {
       "Name": "Flash",
       "FileName": "Xdows-Model-Pro-Flash.onnx",
-      "InputDimension": 68,
+      "InputDimension": 66,
       "FeatureOffset": 299,
-      "FeatureCount": 68
+      "FeatureCount": 66
     },
     {
       "Name": "RawStat",
       "FileName": "Xdows-Model-Pro-RawStat.onnx",
       "InputDimension": 120,
-      "FeatureOffset": 367,
+      "FeatureOffset": 365,
       "FeatureCount": 120
     },
     {
       "Name": "Structural",
       "FileName": "Xdows-Model-Pro-Structural.onnx",
       "InputDimension": 32,
-      "FeatureOffset": 487,
+      "FeatureOffset": 485,
       "FeatureCount": 32
     },
     {
       "Name": "ImportBehavior",
       "FileName": "Xdows-Model-Pro-ImportBehavior.onnx",
       "InputDimension": 4624,
-      "FeatureOffset": 519,
+      "FeatureOffset": 517,
       "FeatureCount": 4624
     }
   ],

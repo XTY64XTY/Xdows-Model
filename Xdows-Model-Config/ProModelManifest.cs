@@ -6,7 +6,7 @@ namespace Xdows_Model_Config;
 /// Pro Stacking 模型的结构清单，与融合模型文件放在一起（文件名 = 模型名 + <see cref="FileSuffix"/>）。
 /// 训练端导出模型时写出，推理端加载时严格校验：特征版本、分支维度与偏移、哈希算法与种子、
 /// 分支文件完整性、清单与模型文件名一致性，任何一项不匹配都抛出明确异常，拒绝静默降级。
-/// 旧版四分支模型没有该清单，推理端走兼容路径，不受影响。
+/// 不提供旧版 Pro 模型兼容路径。
 /// </summary>
 public sealed class ProModelManifest
 {
@@ -75,7 +75,7 @@ public sealed class ProModelManifest
 
     /// <summary>
     /// 读取清单并反序列化。文件缺失、JSON 损坏或内容为空时抛出带原因的明确异常。
-    /// 调用方若需要兼容无清单的旧模型，应先通过 <see cref="Exists"/> 判断。
+    /// 缺少清单的模型不受支持。
     /// </summary>
     public static ProModelManifest Load(string modelPath)
     {

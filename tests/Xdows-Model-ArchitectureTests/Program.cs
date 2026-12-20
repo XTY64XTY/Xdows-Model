@@ -24,9 +24,134 @@ if (args.Length > 0 && args[0].Equals("--benchmark-standard-train", StringCompar
     return;
 }
 
+if (args.Length > 0 && args[0].Equals("--check-flash-region-equivalence", StringComparison.OrdinalIgnoreCase))
+{
+    // 需要真实样本目录：[每类随机文件数=2500] [黑样本目录] [白样本目录] [每类 512KB-10MB 与 >10MB 文件数=300] [种子]。
+    FlashRegionEquivalenceTests.Run(
+        args.Length > 2 ? args[2] : @"D:\Code\Model\Files\Black",
+        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\White",
+        args.Length > 1 ? int.Parse(args[1]) : 2500,
+        args.Length > 4 ? int.Parse(args[4]) : 300,
+        args.Length > 5 ? int.Parse(args[5]) : 20261220);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-pro-equivalence", StringComparison.OrdinalIgnoreCase))
+{
+    // 需要真实样本目录：[每类随机文件数=300] [黑样本目录] [白样本目录] [每类 >10MB 文件数=12] [种子=20261220]。
+    ProFeatureEquivalenceTests.Run(
+        args.Length > 2 ? args[2] : @"D:\Code\Model\Files\Black",
+        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\White",
+        args.Length > 1 ? int.Parse(args[1]) : 300,
+        args.Length > 4 ? int.Parse(args[4]) : 12,
+        args.Length > 5 ? int.Parse(args[5]) : 20261220);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--capture-full-features", StringComparison.OrdinalIgnoreCase))
+{
+    // 需要真实样本目录：[采集文件] [每类随机文件数=300] [黑样本目录] [白样本目录] [每类 >10MB 文件数=12] [种子] [重复次数=3] [每类最大文件数=0]。
+    FullFeatureCaptureTests.Capture(
+        args[1],
+        args.Length > 2 ? int.Parse(args[2]) : 300,
+        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\Black",
+        args.Length > 4 ? args[4] : @"D:\Code\Model\Files\White",
+        args.Length > 5 ? int.Parse(args[5]) : 12,
+        args.Length > 8 ? int.Parse(args[8]) : 0,
+        args.Length > 6 ? int.Parse(args[6]) : 20261220,
+        args.Length > 7 ? int.Parse(args[7]) : 3);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--time-extraction", StringComparison.OrdinalIgnoreCase))
+{
+    // [结果文件] [采集文件] [每桶每类文件数=12] [重复次数=6]：整文件 Standard/Pro 提取的 CPU 耗时（内存字节，取最小），
+    // 结果文件已存在时与上一份结果按同一批文件配对。
+    ExtractionTimingTests.Run(args[1], args[2], args.Length > 3 ? int.Parse(args[3]) : 12, args.Length > 4 ? int.Parse(args[4]) : 6);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--profile-standard", StringComparison.OrdinalIgnoreCase))
+{
+    // [文件]：单个文件上 Standard 提取的分段耗时，用来定位剩余时间花在哪里。
+    ExtractionTimingTests.Profile(args[1]);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--time-adaptive-cascade", StringComparison.OrdinalIgnoreCase))
+{
+    // [结果文件] [每类随机文件数=250] [黑样本目录] [白样本目录] [每类 >10MB 文件数=8] [种子=20261221] [热重复次数=5]：
+    // Adaptive 级联逐文件的首次触碰与热耗时；结果文件已存在时与上一份结果按同一批文件配对。
+    AdaptiveCascadeTimingTests.Run(
+        args[1],
+        args.Length > 2 ? int.Parse(args[2]) : 250,
+        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\Black",
+        args.Length > 4 ? args[4] : @"D:\Code\Model\Files\White",
+        args.Length > 5 ? int.Parse(args[5]) : 8,
+        args.Length > 6 ? int.Parse(args[6]) : 20261221,
+        args.Length > 7 ? int.Parse(args[7]) : 5);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-adaptive-read", StringComparison.OrdinalIgnoreCase))
+{
+    // [采集文件] [每类额外随机文件数=200] [黑样本目录] [白样本目录] [每类额外 >10MB 文件数=10] [种子=20261221]：
+    // 级联升级到 Pro 时的整文件缓冲（head + 续读）必须与 File.ReadAllBytes 逐字节一致。
+    FullFeatureCaptureTests.CheckWholeFileRead(
+        args[1],
+        args.Length > 2 ? int.Parse(args[2]) : 200,
+        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\Black",
+        args.Length > 4 ? args[4] : @"D:\Code\Model\Files\White",
+        args.Length > 5 ? int.Parse(args[5]) : 10,
+        args.Length > 6 ? int.Parse(args[6]) : 20261221);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--compare-full-features", StringComparison.OrdinalIgnoreCase))
+{
+    // [采集文件] [重复次数=3] [另存本次测量结果的采集文件]：按采集时的文件列表重新提取，要求与基线逐位一致，并输出基线/当前的分桶耗时。
+    FullFeatureCaptureTests.Compare(args[1], args.Length > 2 ? int.Parse(args[2]) : 3, args.Length > 3 ? args[3] : null);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-block-entropy-table", StringComparison.OrdinalIgnoreCase))
+{
+    BlockEntropyTableTests.Run();
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-native-parity", StringComparison.OrdinalIgnoreCase))
+{
+    // [留档文件] [Native DLL 目录] [每类随机文件数=150] [黑样本目录] [白样本目录] [每类 >10MB 文件数=6] [种子=20261221]。
+    // 留档文件不存在：用该目录的 DLL 扫描并留档；已存在：用该目录的 DLL 重扫同一批文件，与留档逐位比对并对照 Managed。
+    NativeParityTests.Run(
+        args[1],
+        args[2],
+        args.Length > 3 ? int.Parse(args[3]) : 150,
+        args.Length > 4 ? args[4] : @"D:\Code\Model\Files\Black",
+        args.Length > 5 ? args[5] : @"D:\Code\Model\Files\White",
+        args.Length > 6 ? int.Parse(args[6]) : 6,
+        args.Length > 7 ? int.Parse(args[7]) : 20261221);
+    return;
+}
+
 if (args.Length > 0 && args[0].Equals("--benchmark-threshold-sweep", StringComparison.OrdinalIgnoreCase))
 {
     RunThresholdSweepBenchmark(args.Length > 1 ? int.Parse(args[1]) : 50_000);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--capture-training-baseline", StringComparison.OrdinalIgnoreCase))
+{
+    TrainingPipelineWorkTests.CaptureBaseline(args.Length > 1 ? args[1] : null);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--verify-training-pipeline", StringComparison.OrdinalIgnoreCase))
+{
+    if (args.Length < 2)
+        throw new InvalidOperationException("--verify-training-pipeline 需要基线哈希文件路径。");
+    TrainingPipelineWorkTests.VerifyTrainingPipeline(args[1]);
     return;
 }
 
@@ -36,6 +161,26 @@ if (args.Length > 0 && args[0].Equals("--benchmark-pro-train", StringComparison.
         args.Length > 1 ? int.Parse(args[1]) : 2_000,
         args.Length > 2 ? int.Parse(args[2]) : 1,
         args.Length > 3 ? int.Parse(args[3]) : 40);
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-standard-missing-feature", StringComparison.OrdinalIgnoreCase))
+{
+    TrainingPipelineWorkTests.CheckStandardSkipsMissingFeatures(
+        Path.Combine(Environment.SystemDirectory, "kernel32.dll"),
+        Path.Combine(Environment.SystemDirectory, "notepad.exe"));
+    return;
+}
+
+if (args.Length > 0 && args[0].Equals("--check-training-ui", StringComparison.OrdinalIgnoreCase))
+{
+    // 需要真实控制台（固定布局）：stdout 被重定向时结论为 SKIP。第二个参数是原始输出的捕获文件，
+    // 之后可跟 --ctrl-c（会话中模拟 Ctrl+C，预期进程以 130 退出）或 --verify-ctrl-c（只校验上一步的捕获文件）。
+    Environment.ExitCode = TrainingUiFixedLayoutSelfCheck.Run(
+        args.Length > 1 && !args[1].StartsWith("--", StringComparison.Ordinal)
+            ? args[1]
+            : Path.Combine(Path.GetTempPath(), "xdows-training-ui-frame.txt"),
+        args.Skip(1).ToArray());
     return;
 }
 
@@ -82,8 +227,15 @@ AssertModelDirectoryLayout();
 FeatureCacheStoreArchitectureTests.Run(
     peSamplePath,
     Path.Combine(Environment.SystemDirectory, "kernel32.dll"));
+SingleModelTrainingTests.Run(
+    Path.Combine(Environment.SystemDirectory, "kernel32.dll"),
+    peSamplePath);
+TrainingPipelineWorkTests.RunDefaultChecks(
+    Path.Combine(Environment.SystemDirectory, "kernel32.dll"),
+    peSamplePath);
 ProImportBehaviorArchitectureTests.Run(peSamplePath);
 BrewTotalEngineProtocolTests.Run(peSamplePath);
+TrainingUiArchitectureTests.Run();
 Console.WriteLine("PASS: Standard training policy preserves class balance and optimizes recall under an FPR cap.");
 Console.WriteLine("PASS: Pro training reuses prepared features and branch copies preserve feature values.");
 Console.WriteLine("PASS: Threshold sweep matches the exhaustive per-row confusion matrix.");

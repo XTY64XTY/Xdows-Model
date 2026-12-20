@@ -1,6 +1,9 @@
+using System.Buffers.Binary;
+using System.Diagnostics;
+using System.Security.Cryptography;
+using System.Text;
 using Microsoft.ML;
 using Microsoft.ML.Data;
-using System.Diagnostics;
 using Xdows_Model_Config;
 using Xdows_Model_Invoker;
 
@@ -13,6 +16,109 @@ public class ModelTrainer
     private readonly ProGbdtLearner _proLearner;
     private ProStackingTrainingResult? _lastProTrainingResult;
     private volatile bool _proTrainingCancelled;
+    private Dictionary<string, float[]>? _activeFeatures;
+    private bool _sharedProFeaturesEnabled;
+    private IReadOnlyList<ProFeatureCacheEntry>? _sharedProEntries;
+    private int _sharedProFailedCount;
+    private TimeSpan _sharedProElapsed;
+    internal TrainingMetrics? LastTrainingMetrics { get; private set; }
+
+    /// <summary>
+    /// train-all 单遍特征提取开关：Standard / Flash 与 Pro 在同一会话训练时，只构建一次 Pro 特征缓存，
+    /// Standard / Flash 直接从 Pro 混合特征向量中切片（见 <see cref="ProBranches"/> 的偏移定义），
+    /// 不再各自整份读取、扫描数据集。单模型训练不启用，保持原有缓存与提取行为。
+    /// </summary>
+    internal void EnableSharedProFeatureSource()
+    {
+        _sharedProFeaturesEnabled = true;
+    }
+
+    private void EnsureSharedProFeaturesLoaded(IReadOnlyList<FileData> fileData)
+    {
+        if (_sharedProEntries != null)
+            return;
+
+        var proStore = new FeatureCacheStore(_config.FeatureCacheFolder);
+        Console.WriteLine($"  Pro 特征缓存：正在读取索引并检查复用项（{fileData.Count} 个文件）...");
+        var progressStopwatch = Stopwatch.StartNew();
+        long lastReportTick = 0;
+        ModelFeatureCacheResult proResult = proStore.LoadOrExtract(
+            FeatureCacheModelType.Pro,
+            fileData,
+            bytes => ProHybridFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray(),
+            (done, total) =>
+            {
+                long now = Stopwatch.GetTimestamp();
+                if (done < total && now - Interlocked.Read(ref lastReportTick) < Stopwatch.Frequency / 2)
+                    return;
+                Interlocked.Exchange(ref lastReportTick, now);
+                double rate = done / Math.Max(progressStopwatch.Elapsed.TotalSeconds, 0.001);
+                double percent = total > 0 ? done * 100d / total : 100d;
+                Console.Write($"\r  Pro 特征缓存：正在提取 {done:N0} / {total:N0}（{percent:F1}%，{rate:N0} 文件/秒）");
+            });
+        Console.WriteLine();
+        _sharedProEntries = proResult.Entries;
+        _sharedProFailedCount = fileData.Count - proResult.Entries.Count;
+        _sharedProElapsed = proResult.Elapsed;
+        Console.WriteLine(
+            $"  Pro 特征缓存（单遍提取）：{(proResult.CacheMatched ? "命中" : "未命中")}，复用 {proResult.ReusedCount}，" +
+            $"新提取 {proResult.ExtractedCount}，有效 {proResult.Entries.Count}，失败 {_sharedProFailedCount}");
+    }
+
+    private Dictionary<string, float[]> LoadSharedBranchFeatures(
+        IReadOnlyList<FileData> fileData,
+        FeatureCacheModelType modelType)
+    {
+        EnsureSharedProFeaturesLoaded(fileData);
+        ProBranch branch = modelType == FeatureCacheModelType.Flash ? ProBranch.Flash : ProBranch.Standard;
+        var map = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (ProFeatureCacheEntry entry in _sharedProEntries!)
+            map[entry.FilePath] = ProBranches.Extract(entry.Features, branch);
+        Console.WriteLine(
+            $"  {modelType} 特征缓存：由 Pro 特征切片派生（{branch}），复用 {map.Count}，失败 {_sharedProFailedCount}");
+        return map;
+    }
+
+    private bool TryGetCachedFeature(string filePath, out float[] features)
+    {
+        if (_activeFeatures != null && _activeFeatures.TryGetValue(filePath, out float[]? cached))
+        {
+            features = cached;
+            return true;
+        }
+        features = Array.Empty<float>();
+        return false;
+    }
+
+    /// <summary>自动检测模型类型对应的持久化缓存，未命中时提取并写入缓存。</summary>
+    private Dictionary<string, float[]> LoadFeaturesWithCache(
+        IReadOnlyList<FileData> fileData,
+        FeatureCacheModelType modelType,
+        Func<byte[], float[]> extractor)
+    {
+        var store = new FeatureCacheStore(_config.FeatureCacheFolder);
+        Console.WriteLine($"  {modelType} 特征缓存：正在读取索引并检查复用项（{fileData.Count} 个文件）...");
+        var progressStopwatch = Stopwatch.StartNew();
+        long lastReportTick = 0;
+        ModelFeatureCacheResult result = store.LoadOrExtract(modelType, fileData, extractor, (done, total) =>
+        {
+            long now = Stopwatch.GetTimestamp();
+            if (done < total && now - Interlocked.Read(ref lastReportTick) < Stopwatch.Frequency / 2)
+                return;
+            Interlocked.Exchange(ref lastReportTick, now);
+            double rate = done / Math.Max(progressStopwatch.Elapsed.TotalSeconds, 0.001);
+            double percent = total > 0 ? done * 100d / total : 100d;
+            Console.Write($"\r  {modelType} 特征缓存：正在提取 {done:N0} / {total:N0}（{percent:F1}%，{rate:N0} 文件/秒）");
+        });
+        Console.WriteLine();
+        Console.WriteLine(
+            $"  {modelType} 特征缓存：{(result.CacheMatched ? "命中" : "未命中")}，复用 {result.ReusedCount}，" +
+            $"新提取 {result.ExtractedCount}，失败 {result.FailedCount}，耗时 {result.Elapsed.TotalSeconds:F1}s");
+        var map = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+        foreach (ProFeatureCacheEntry entry in result.Entries)
+            map[entry.FilePath] = entry.Features;
+        return map;
+    }
 
     public ModelTrainer(TrainingConfig config)
     {
@@ -59,9 +165,9 @@ public class ModelTrainer
 
     private ITransformer? TrainPro(List<FileData> fileData, string modelPath, string? onnxPath)
     {
-        Console.WriteLine("\n开始训练 Pro GBDT 混合特征模型...");
+        Console.WriteLine("开始训练 Pro GBDT 混合特征模型...");
         Console.WriteLine($"固定特征组成：Standard {FileFeatures.FeatureCount} 维 + Flash {FlashFileFeatures.FeatureCount} 维 + RawStat {ProRawStatFeatures.TotalCount} 维 + PE结构 {ProHybridFileFeatures.StructuralFeatureCount} 维 + 导入行为 {FeatureSchema.ProImportBehaviorCount} 维");
-        Console.WriteLine($"总特征维度：{ProHybridFileFeatures.FeatureCount}\n");
+        Console.WriteLine($"总特征维度：{ProHybridFileFeatures.FeatureCount}");
 
         if (_proTrainingCancelled)
         {
@@ -70,18 +176,55 @@ public class ModelTrainer
         }
 
         Stopwatch cacheStopwatch = Stopwatch.StartNew();
-        var cacheStore = new ProFeatureCacheStore(_config.FeatureCacheFolder);
-        IReadOnlyList<ProFeatureCacheEntry> cachedEntries = cacheStore.LoadForTraining(
-            fileData,
-            out int extractedFeatureCount,
-            out int reusedFeatureCount);
-        var featureCache = new ProFeatureCache(
-            cachedEntries.ToList(),
-            fileData.Count - cachedEntries.Count,
-            TimeSpan.Zero);
-        cacheStopwatch.Stop();
-        Console.WriteLine($"  Pro 特征缓存：复用 {reusedFeatureCount}，新提取 {extractedFeatureCount}，有效 {cachedEntries.Count}");
-        Console.WriteLine($"  Pro 特征缓存加载耗时：{cacheStopwatch.Elapsed.TotalSeconds:F1}s");
+        ProFeatureCache featureCache;
+        if (_sharedProFeaturesEnabled)
+        {
+            // train-all：候选文件的有效性完全由 Pro 特征缓存决定，Standard / Flash 使用其切片时
+            // 也只在同一批样本上训练；若之前的阶段已经单遍提取过，这里直接复用。
+            EnsureSharedProFeaturesLoaded(fileData);
+            _activeFeatures = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (ProFeatureCacheEntry entry in _sharedProEntries!)
+                _activeFeatures[entry.FilePath] = entry.Features;
+            featureCache = new ProFeatureCache(
+                _sharedProEntries!.ToList(),
+                fileData.Count - _sharedProEntries.Count,
+                _sharedProElapsed);
+            cacheStopwatch.Stop();
+            Console.WriteLine($"  Pro 特征缓存：复用本次会话单遍提取结果，有效 {_sharedProEntries.Count}，失败 {fileData.Count - _sharedProEntries.Count}");
+            Console.WriteLine($"  Pro 特征缓存加载耗时：{cacheStopwatch.Elapsed.TotalSeconds:F1}s");
+        }
+        else
+        {
+            var proStore = new FeatureCacheStore(_config.FeatureCacheFolder);
+            Console.WriteLine($"  Pro 特征缓存：正在读取索引并检查复用项（{fileData.Count} 个文件）...");
+            var progressStopwatch = Stopwatch.StartNew();
+            long lastReportTick = 0;
+            ModelFeatureCacheResult proResult = proStore.LoadOrExtract(
+                FeatureCacheModelType.Pro,
+                fileData,
+                bytes => ProHybridFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray(),
+                (done, total) =>
+                {
+                    long now = Stopwatch.GetTimestamp();
+                    if (done < total && now - Interlocked.Read(ref lastReportTick) < Stopwatch.Frequency / 2)
+                        return;
+                    Interlocked.Exchange(ref lastReportTick, now);
+                    double rate = done / Math.Max(progressStopwatch.Elapsed.TotalSeconds, 0.001);
+                    double percent = total > 0 ? done * 100d / total : 100d;
+                    Console.Write($"\r  Pro 特征缓存：正在提取 {done:N0} / {total:N0}（{percent:F1}%，{rate:N0} 文件/秒）");
+                });
+            Console.WriteLine();
+            _activeFeatures = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
+            foreach (ProFeatureCacheEntry entry in proResult.Entries)
+                _activeFeatures[entry.FilePath] = entry.Features;
+            featureCache = new ProFeatureCache(
+                proResult.Entries.ToList(),
+                fileData.Count - proResult.Entries.Count,
+                proResult.Elapsed);
+            cacheStopwatch.Stop();
+            Console.WriteLine($"  Pro 特征缓存：{(proResult.CacheMatched ? "命中" : "未命中")}，复用 {proResult.ReusedCount}，新提取 {proResult.ExtractedCount}，有效 {proResult.Entries.Count}");
+            Console.WriteLine($"  Pro 特征缓存加载耗时：{cacheStopwatch.Elapsed.TotalSeconds:F1}s");
+        }
         if (_proTrainingCancelled)
         {
             Console.WriteLine("Pro 训练已取消。");
@@ -95,7 +238,7 @@ public class ModelTrainer
             return null;
         }
 
-        Console.WriteLine($"\n正在保存 Pro 模型...");
+        Console.WriteLine($"正在保存 Pro 模型...");
         try
         {
             Stopwatch exportStopwatch = Stopwatch.StartNew();
@@ -110,11 +253,20 @@ public class ModelTrainer
             return null;
         }
 
+        try
+        {
+            result.SaveOofArtifacts(modelPath);
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"  Pro OOF 产物保存失败：{ex.Message}");
+        }
+
         _lastProTrainingResult = result;
-        WriteProEvaluationReport(modelPath, result.Evaluation);
+        WriteProEvaluationReport(modelPath, result.Evaluation, result.Health);
         WriteProThresholdManifest(modelPath, onnxPath, result.Evaluation);
 
-        Console.WriteLine($"\n=== Pro GBDT 混合特征模型训练完成 ===");
+        Console.WriteLine($"=== Pro GBDT 混合特征模型训练完成 ===");
         Console.WriteLine($"最终特征维度：{ProHybridFileFeatures.FeatureCount}");
         Console.WriteLine($"测试集 AUC：{result.Evaluation.TestAuc:P4}");
         Console.WriteLine($"训练集 AUC：{result.Evaluation.TrainAuc:P4}");
@@ -175,13 +327,22 @@ public class ModelTrainer
         Console.WriteLine($"  正在训练 Pro {_proLearner.Name} Stacking 模型...");
         var result = new ProStackingTrainer(_mlContext, _config, _proLearner).Train(samples);
         var evaluation = result.Evaluation;
+        LastTrainingMetrics = new TrainingMetrics(
+            evaluation.TestAuc,
+            evaluation.CostThreshold.Metrics.TruePositiveRate,
+            evaluation.CostThreshold.Metrics.FalsePositiveRate,
+            evaluation.OperatingThreshold,
+            evaluation.CostThreshold.Cost);
         Console.WriteLine($"  测试集 AUC: {evaluation.TestAuc:P4}，AUPRC: {evaluation.TestAuprc:P4}");
         Console.WriteLine($"  检出率: {evaluation.TestThresholdMetrics.TruePositiveRate:P4}，误报率: {evaluation.TestThresholdMetrics.FalsePositiveRate:P4}");
         Console.WriteLine($"  OOF 训练 AUC: {evaluation.TrainAuc:P4}，AUC Gap: {evaluation.AucGap:P4}");
         return result;
     }
 
-    private void WriteProEvaluationReport(string modelPath, ProTrainingEvaluation evaluation)
+    private void WriteProEvaluationReport(
+        string modelPath,
+        ProTrainingEvaluation evaluation,
+        ProBranchHealthReport branchHealth)
     {
         try
         {
@@ -221,6 +382,7 @@ public class ModelTrainer
                     AucGap = evaluation.AucGap,
                     Warning = double.IsNaN(evaluation.AucGap) ? "Evaluation failed" : evaluation.AucGap > 0.05 ? "Possible overfitting" : evaluation.AucGap < -0.02 ? "Anomalous" : null
                 },
+                BranchHealth = branchHealth,
                 BestF1Threshold = new
                 {
                     Threshold = evaluation.BestThreshold,
@@ -356,7 +518,6 @@ public class ModelTrainer
             try
             {
                 manifest.Save(path);
-                Console.WriteLine($"  阈值清单已保存至: {ModelThresholdManifest.ResolvePath(path)}");
             }
             catch (Exception ex)
             {
@@ -370,7 +531,9 @@ public class ModelTrainer
         if (_lastProTrainingResult == null)
             throw new InvalidOperationException("当前训练器中没有可用的 Pro Stacking 分支模型。");
 
-        float[] proFeatures = ProHybridFeatureExtractor.ExtractFeatures(fileData.FilePath).ToFloatArray();
+        float[] proFeatures = TryGetCachedFeature(fileData.FilePath, out float[] prepared)
+            ? prepared
+            : ProHybridFeatureExtractor.ExtractFeatures(fileData.FilePath).ToFloatArray();
         var branchScores = new float[FeatureSchema.ProFusionFeatureCount];
         foreach (var branch in _lastProTrainingResult.BranchModels)
         {
@@ -393,24 +556,46 @@ public class ModelTrainer
         PrintPrediction(fileData, prediction, _config.ProThreshold);
     }
 
-    private ITransformer TrainCore(List<FileData> fileData, string modelPath, string? onnxPath, bool flash)
+    internal ITransformer TrainCore(List<FileData> fileData, string modelPath, string? onnxPath, bool flash)
     {
+        LastTrainingMetrics = null;
         int expectedFeatureCount = flash ? FlashFileFeatures.FeatureCount : FileFeatures.FeatureCount;
         string modeLabel = flash ? "Flash " : "";
 
-        Console.WriteLine($"\n开始训练{modeLabel}模型...");
+        Console.WriteLine($"开始训练{modeLabel}模型...");
+
+        FeatureCacheModelType cacheModelType = flash ? FeatureCacheModelType.Flash : FeatureCacheModelType.Standard;
+        _activeFeatures = _sharedProFeaturesEnabled
+            ? LoadSharedBranchFeatures(fileData, cacheModelType)
+            : LoadFeaturesWithCache(
+                fileData,
+                cacheModelType,
+                bytes => flash
+                    ? FlashFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray()
+                    : FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray());
 
         var validData = new List<FileData>(fileData.Count);
         var validFeatures = new List<float[]>(fileData.Count);
         int emptyFeaturesCount = 0;
+        int emptyBlackCount = 0;
+        int emptyWhiteCount = 0;
         int wrongSizeCount = 0;
 
         foreach (var fd in fileData)
         {
-            var features = flash ? fd.FlashFeatures.ToFloatArray() : fd.Features.ToFloatArray();
-            if (features.Length == 0)
+            // Flash 走持久化缓存：缓存里没有即提取失败。此时 fd.FlashFeatures 是未填充的默认值（66 个 0），
+            // 不能当作有效样本，否则提取失败的文件会变成看似合法的全零行。
+            float[]? features = TryGetCachedFeature(fd.FilePath, out float[] cachedFeatures)
+                ? cachedFeatures
+                : null;
+
+            if (features == null || features.Length == 0)
             {
                 emptyFeaturesCount++;
+                if (fd.Label)
+                    emptyBlackCount++;
+                else
+                    emptyWhiteCount++;
             }
             else if (features.Length != expectedFeatureCount)
             {
@@ -428,7 +613,8 @@ public class ModelTrainer
         }
 
         if (emptyFeaturesCount > 0)
-            Console.WriteLine($"警告：{emptyFeaturesCount} 个文件特征为空");
+            Console.WriteLine(
+                $"警告：{emptyFeaturesCount} 个文件特征为空（提取失败或缺失），已跳过（黑 {emptyBlackCount}，白 {emptyWhiteCount}）");
         if (wrongSizeCount > 0)
             Console.WriteLine($"警告：{wrongSizeCount} 个文件特征数量不正确");
 
@@ -443,19 +629,20 @@ public class ModelTrainer
         IDataView fullDataView;
         string labelColumnName;
         List<BinaryTrainingData>? standardRows = null;
+        List<FlashBinaryTrainingData>? flashRows = null;
 
         if (flash)
         {
-            var trainingData = new List<FlashBinaryTrainingData>(validData.Count);
+            flashRows = new List<FlashBinaryTrainingData>(validData.Count);
             for (int i = 0; i < validData.Count; i++)
             {
-                trainingData.Add(new FlashBinaryTrainingData
+                flashRows.Add(new FlashBinaryTrainingData
                 {
                     Features = validFeatures[i],
                     Label = validData[i].Label
                 });
             }
-            fullDataView = _mlContext.Data.LoadFromEnumerable(trainingData);
+            fullDataView = _mlContext.Data.LoadFromEnumerable(flashRows);
             labelColumnName = nameof(FlashBinaryTrainingData.Label);
         }
         else
@@ -477,9 +664,20 @@ public class ModelTrainer
         IDataView testData;
         if (flash)
         {
-            var trainTestSplit = _mlContext.Data.TrainTestSplit(fullDataView, testFraction: 0.2);
-            trainData = trainTestSplit.TrainSet;
-            testData = trainTestSplit.TestSet;
+            // 按文件路径哈希的确定性分层切分（见 FlashHoldoutSplit）：不依赖 MLContext 的随机状态，
+            // 数据集增长、行序变化或同一会话先训练了别的模型，都不会改变已有文件的归属。
+            FlashHoldoutSplitResult split = FlashHoldoutSplit.Partition(validData, _config.BlackFolder, _config.WhiteFolder);
+            trainData = _mlContext.Data.LoadFromEnumerable(split.TrainIndices.Select(index => flashRows![index]).ToList());
+            testData = _mlContext.Data.LoadFromEnumerable(split.TestIndices.Select(index => flashRows![index]).ToList());
+            Console.WriteLine(
+                $"Flash 分层切分：训练 {split.TrainIndices.Count}（黑 {split.TrainBlackCount}，白 {split.TrainWhiteCount}），" +
+                $"测试 {split.TestIndices.Count}（黑 {split.TestBlackCount}，白 {split.TestWhiteCount}）");
+            // 保留测试集落盘：评估器用 --holdout 读这份清单，对新模型做不掺训练样本的评估。
+            string holdoutPath = FlashHoldoutSplit.SaveHoldoutList(
+                Path.GetDirectoryName(modelPath) ?? string.Empty,
+                Path.GetFileNameWithoutExtension(modelPath),
+                split.TestIndices.Select(index => validData[index].FilePath));
+            Console.WriteLine($"Flash 保留测试集清单已保存至: {holdoutPath}");
         }
         else
         {
@@ -495,7 +693,10 @@ public class ModelTrainer
         var pipeline = flash ? BuildFlashPipeline(labelColumnName) : BuildPipeline(labelColumnName);
 
         Console.WriteLine($"正在训练{modeLabel}LightGBM 模型...");
+        var fitStopwatch = Stopwatch.StartNew();
         var evaluationModel = pipeline.Fit(trainData);
+        fitStopwatch.Stop();
+        Console.WriteLine($"{modeLabel}LightGBM 训练完成，耗时 {fitStopwatch.Elapsed.TotalSeconds:F1}s。");
 
         Console.WriteLine($"正在评估{modeLabel}模型...");
         double threshold = flash ? _config.FlashThreshold : _config.StandardThreshold;
@@ -510,7 +711,10 @@ public class ModelTrainer
         if (!flash)
         {
             Console.WriteLine("正在使用全部有效样本重训最终 Standard 模型...");
+            fitStopwatch.Restart();
             model = pipeline.Fit(fullDataView);
+            fitStopwatch.Stop();
+            Console.WriteLine($"Standard 全量重训完成，耗时 {fitStopwatch.Elapsed.TotalSeconds:F1}s。");
         }
 
         Console.WriteLine($"正在保存{modeLabel}ML.NET 模型到：{modelPath}");
@@ -519,7 +723,7 @@ public class ModelTrainer
 
         if (!string.IsNullOrEmpty(onnxPath))
         {
-            Console.WriteLine($"\n正在导出{modeLabel}ONNX 模型到：{onnxPath}");
+            Console.WriteLine($"正在导出{modeLabel}ONNX 模型到：{onnxPath}");
             try
             {
                 ExportToOnnx(model, fullDataView, onnxPath);
@@ -616,7 +820,7 @@ public class ModelTrainer
         var sweep = new ThresholdSweep(rows);
         var thresholdMetrics = sweep.Compute(threshold);
 
-        Console.WriteLine("\n=== 模型评估结果 ===");
+        Console.WriteLine("=== 模型评估结果 ===");
         Console.WriteLine($"AUC: {metrics.AreaUnderRocCurve:P4}");
         Console.WriteLine($"AUPRC: {metrics.AreaUnderPrecisionRecallCurve:P4}");
         Console.WriteLine($"判毒阈值: {threshold:F2}%");
@@ -625,7 +829,7 @@ public class ModelTrainer
         Console.WriteLine($"误报率 (FPR): {thresholdMetrics.FalsePositiveRate:P4}");
         Console.WriteLine($"F1 分数: {thresholdMetrics.F1Score:P4}");
 
-        Console.WriteLine("\n混淆矩阵:");
+        Console.WriteLine("混淆矩阵:");
         Console.WriteLine($"TP: {thresholdMetrics.TruePositive}, FN: {thresholdMetrics.FalseNegative}");
         Console.WriteLine($"FP: {thresholdMetrics.FalsePositive}, TN: {thresholdMetrics.TrueNegative}");
 
@@ -634,7 +838,7 @@ public class ModelTrainer
             var constrained = StandardTrainingPolicy.FindThresholdAtMaximumFalsePositiveRate(
                 sweep,
                 maximumFalsePositiveRate.Value);
-            Console.WriteLine($"\n低误报校准（FPR <= {maximumFalsePositiveRate.Value:P2}）:");
+            Console.WriteLine($"低误报校准（FPR <= {maximumFalsePositiveRate.Value:P2}）:");
             Console.WriteLine($"推荐阈值: {constrained.Threshold:F1}%");
             Console.WriteLine($"检出率 (TPR): {constrained.Metrics.TruePositiveRate:P4}");
             Console.WriteLine($"误报率 (FPR): {constrained.Metrics.FalsePositiveRate:P4}");
@@ -643,7 +847,13 @@ public class ModelTrainer
         CostThresholdSelection costSelection = CostSensitiveThreshold.FindMinimumCostThreshold(
             sweep,
             _config.FalsePositiveCostRatio);
-        Console.WriteLine($"\n代价敏感校准（1 误报 = {_config.FalsePositiveCostRatio} 漏报）:");
+        LastTrainingMetrics = new TrainingMetrics(
+            metrics.AreaUnderRocCurve,
+            costSelection.Metrics.TruePositiveRate,
+            costSelection.Metrics.FalsePositiveRate,
+            costSelection.Threshold,
+            costSelection.Cost);
+        Console.WriteLine($"代价敏感校准（1 误报 = {_config.FalsePositiveCostRatio} 漏报）:");
         Console.WriteLine($"推荐阈值: {costSelection.Threshold:F2}%");
         Console.WriteLine($"检出率 (TPR): {costSelection.Metrics.TruePositiveRate:P4}");
         Console.WriteLine($"误报率 (FPR): {costSelection.Metrics.FalsePositiveRate:P4}");
@@ -716,9 +926,12 @@ public class ModelTrainer
     public void Predict(ITransformer model, FileData fileData)
     {
         var predictionEngine = _mlContext.Model.CreatePredictionEngine<BinaryTrainingData, BinaryModelPrediction>(model);
+        float[] features = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
+            ? cachedFeatures
+            : FeatureExtractor.ExtractFromBytes(File.ReadAllBytes(fileData.FilePath)).ToFloatArray();
         var prediction = predictionEngine.Predict(new BinaryTrainingData
         {
-            Features = fileData.Features.ToFloatArray(),
+            Features = features,
             Label = fileData.Label
         });
         PrintPrediction(fileData, prediction, _config.StandardThreshold);
@@ -727,9 +940,12 @@ public class ModelTrainer
     public void PredictFlash(ITransformer model, FileData fileData)
     {
         var predictionEngine = _mlContext.Model.CreatePredictionEngine<FlashBinaryTrainingData, BinaryModelPrediction>(model);
+        float[] flashFeatures = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
+            ? cachedFeatures
+            : FlashFeatureExtractor.ExtractFromBytes(File.ReadAllBytes(fileData.FilePath)).ToFloatArray();
         var prediction = predictionEngine.Predict(new FlashBinaryTrainingData
         {
-            Features = fileData.FlashFeatures.ToFloatArray(),
+            Features = flashFeatures,
             Label = fileData.Label
         });
         PrintPrediction(fileData, prediction, _config.FlashThreshold);
@@ -738,13 +954,9 @@ public class ModelTrainer
     private static void PrintPrediction(FileData fileData, BinaryModelPrediction prediction, double threshold)
     {
         bool thresholdedLabel = prediction.Probability * 100 >= threshold;
-
-        Console.WriteLine($"\n文件：{Path.GetFileName(fileData.FilePath)}");
-        Console.WriteLine($"实际标签：{(fileData.Label ? "黑文件" : "白文件")}");
-        Console.WriteLine($"预测标签：{(thresholdedLabel ? "黑文件" : "白文件")}");
-        Console.WriteLine($"预测概率：{prediction.Probability:P4}");
-        Console.WriteLine($"预测分数：{prediction.Score:F4}");
-        Console.WriteLine($"判毒阈值：{threshold:F2}%");
+        Console.WriteLine(
+            $"{(fileData.Label ? "黑" : "白")} {Path.GetFileName(fileData.FilePath)} " +
+            $"预测={(thresholdedLabel ? "黑" : "白")}({prediction.Probability:P2}) 分数={prediction.Score:F4} 阈值 {threshold:F2}%");
     }
 }
 
@@ -761,6 +973,13 @@ public class ThresholdEvaluationRow
     public bool Label { get; set; }
     public float Probability { get; set; }
 }
+
+internal sealed record TrainingMetrics(
+    double Auc,
+    double TruePositiveRate,
+    double FalsePositiveRate,
+    double Threshold,
+    double Cost);
 
 public record ThresholdMetrics(
     long TruePositive,
@@ -813,4 +1032,98 @@ public class BinaryModelPrediction
 
     [ColumnName("Probability")]
     public float Probability { get; set; }
+}
+
+internal sealed record FlashHoldoutSplitResult(
+    IReadOnlyList<int> TrainIndices,
+    IReadOnlyList<int> TestIndices,
+    int TrainBlackCount,
+    int TrainWhiteCount,
+    int TestBlackCount,
+    int TestWhiteCount);
+
+/// <summary>
+/// Flash 的保留测试集（holdout）切分：每个文件按「相对类别根目录的路径」的 SHA-256 得到一个只取决于
+/// 文件自身的键，键落在前 <see cref="TestFraction"/> 的进测试集，其余进训练集。两个类别用同一条规则，
+/// 因此分层比例一致；文件的归属与数据集大小、行序和 MLContext 的随机状态都无关：数据集增长、行序变化、
+/// 同一会话里先训练了别的模型，都不会改变已有文件的归属。
+/// </summary>
+internal static class FlashHoldoutSplit
+{
+    public const double TestFraction = 0.2;
+    public const string HoldoutDirectoryName = "holdout";
+    public const string HoldoutFileSuffix = ".holdout.txt";
+
+    public static bool IsHoldout(string classRoot, string filePath)
+    {
+        ulong key = BinaryPrimitives.ReadUInt64LittleEndian(
+            SHA256.HashData(Encoding.UTF8.GetBytes(ResolveRelativePath(classRoot, filePath))));
+        // 取高 53 位映射到 [0, 1)：double 能精确表示，键落在比例边界附近时归属也不会受舍入影响。
+        return (key >> 11) * (1.0 / (1UL << 53)) < TestFraction;
+    }
+
+    public static FlashHoldoutSplitResult Partition(
+        IReadOnlyList<FileData> files,
+        string blackRoot,
+        string whiteRoot)
+    {
+        var train = new List<int>(files.Count);
+        var test = new List<int>(files.Count / 5 + 1);
+        int trainBlack = 0;
+        int trainWhite = 0;
+        int testBlack = 0;
+        int testWhite = 0;
+        for (int index = 0; index < files.Count; index++)
+        {
+            FileData file = files[index];
+            if (IsHoldout(file.Label ? blackRoot : whiteRoot, file.FilePath))
+            {
+                test.Add(index);
+                if (file.Label) testBlack++;
+                else testWhite++;
+            }
+            else
+            {
+                train.Add(index);
+                if (file.Label) trainBlack++;
+                else trainWhite++;
+            }
+        }
+
+        return new FlashHoldoutSplitResult(train, test, trainBlack, trainWhite, testBlack, testWhite);
+    }
+
+    /// <summary>把保留测试集写成按路径排序的文本清单（每行一个绝对路径），返回清单路径。</summary>
+    public static string SaveHoldoutList(
+        string outputDirectory,
+        string modelFileBaseName,
+        IEnumerable<string> holdoutPaths)
+    {
+        string directory = Path.Combine(outputDirectory, HoldoutDirectoryName);
+        Directory.CreateDirectory(directory);
+        string path = Path.Combine(directory, modelFileBaseName + HoldoutFileSuffix);
+        File.WriteAllLines(
+            path,
+            holdoutPaths.Select(Path.GetFullPath).OrderBy(item => item, StringComparer.OrdinalIgnoreCase),
+            new UTF8Encoding(false));
+        return path;
+    }
+
+    private static string ResolveRelativePath(string classRoot, string filePath)
+    {
+        try
+        {
+            string fullPath = Path.GetFullPath(filePath);
+            string root = Path.GetFullPath(classRoot)
+                .TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar) + Path.DirectorySeparatorChar;
+            return fullPath.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+                ? fullPath[root.Length..]
+                : fullPath;
+        }
+        catch
+        {
+            // 路径无法规范化（含非法字符等）时直接用原始路径，切分仍然是确定的。
+            return filePath;
+        }
+    }
 }

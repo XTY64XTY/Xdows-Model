@@ -211,15 +211,12 @@ internal static class ProImportBehaviorArchitectureTests
         {
             throw new InvalidOperationException("ImportBehavior 维度不等于 DLL 哈希 + API 哈希 + 统计特征。");
         }
-        if (FeatureSchema.ProHybridFeatureCount != 5143 || FeatureSchema.ProImportBehaviorCount != 4624)
-            throw new InvalidOperationException("混合特征维度或 ImportBehavior 维度与设计不一致。");
-        // 旧模型偏移在新布局下必须原样保留，否则旧产物无法加载。
-        if (FeatureSchema.ProLegacyHybridFeatureCount != FeatureSchema.ProImportBehaviorOffset)
-            throw new InvalidOperationException("旧版混合特征维度必须等于 ImportBehavior 段的偏移。");
-        if (FeatureSchema.ProFusionFeatureCount != 5 || FeatureSchema.ProLegacyFusionFeatureCount != 4)
-            throw new InvalidOperationException("融合维度必须为新版 5、旧版 4。");
+        if (FeatureSchema.FlashFeatureCount != 66 || FeatureSchema.ProHybridFeatureCount != 5141 || FeatureSchema.ProImportBehaviorCount != 4624)
+            throw new InvalidOperationException("Flash/Pro/ImportBehavior 维度与设计不一致。");
+        if (FeatureSchema.ProFusionFeatureCount != 5)
+            throw new InvalidOperationException("融合维度必须为 5。");
 
-        Console.WriteLine("PASS: Pro 特征 Schema 偏移自洽，新旧布局兼容（旧 519 维 = 新版前 519 维）。");
+        Console.WriteLine("PASS: Pro 特征 Schema 偏移自洽（Flash 66 维 / Pro 5141 维）。");
     }
 
     private static void AssertProBranchLayout()
@@ -231,9 +228,6 @@ internal static class ProImportBehaviorArchitectureTests
 
         if (!ProBranches.All.SequenceEqual(expectedOrder))
             throw new InvalidOperationException($"Pro 分支顺序应为 {string.Join("/", expectedOrder)}，实际 {string.Join("/", ProBranches.All)}。");
-        if (!ProBranches.Legacy.SequenceEqual(expectedOrder.Take(4)))
-            throw new InvalidOperationException("旧版四分支集合与新版前四个分支不一致。");
-
         int expectedOffset = 0;
         foreach (ProBranch branch in ProBranches.All)
         {
@@ -382,8 +376,8 @@ internal static class ProImportBehaviorArchitectureTests
         ExpectManifestRejected("DLL 哈希维度不匹配", manifest => manifest.DllHashDimensions = 256);
         ExpectManifestRejected("API 哈希维度不匹配", manifest => manifest.ApiHashDimensions = 2048);
         ExpectManifestRejected("融合模型文件名不匹配", manifest => manifest.FusionModelFileName = "Xdows-Model-Pro-Other.onnx");
-        ExpectManifestRejected("融合输入维度不匹配", manifest => manifest.FusionInputCount = FeatureSchema.ProLegacyFusionFeatureCount);
-        ExpectManifestRejected("混合特征维度不匹配", manifest => manifest.FeatureCount = FeatureSchema.ProLegacyHybridFeatureCount);
+        ExpectManifestRejected("融合输入维度不匹配", manifest => manifest.FusionInputCount = 4);
+        ExpectManifestRejected("混合特征维度不匹配", manifest => manifest.FeatureCount = 519);
         ExpectManifestRejected("分支输入维度不匹配", manifest => manifest.Branches[4].InputDimension--);
         ExpectManifestRejected("分支特征数不匹配", manifest => manifest.Branches[4].FeatureCount--);
         ExpectManifestRejected("分支偏移不匹配", manifest => manifest.Branches[4].FeatureOffset++);
@@ -432,20 +426,6 @@ internal static class ProImportBehaviorArchitectureTests
             string fusionPath = Path.Combine(directory, "Xdows-Model-Pro.onnx");
             File.WriteAllText(fusionPath, "placeholder");
 
-            // 旧版四分支：没有 Manifest，融合输入 4 维 → 按后缀解析出四条旧分支路径。
-            string[] legacyPaths = ProEnsembleSession.ResolveBranchPaths(
-                fusionPath,
-                FeatureSchema.ProLegacyFusionFeatureCount,
-                out ProBranch[] legacyKinds);
-            if (!legacyKinds.SequenceEqual(ProBranches.Legacy) || legacyPaths.Length != 4)
-                throw new InvalidOperationException("旧版四分支模型的分支解析结果不正确。");
-            foreach (ProBranch branch in ProBranches.Legacy)
-            {
-                string expected = "Xdows-Model-Pro" + ProBranches.ModelFileSuffix(branch) + ".onnx";
-                if (Path.GetFileName(legacyPaths[(int)branch]) != expected)
-                    throw new InvalidOperationException($"旧版 {branch} 分支路径推导错误：{legacyPaths[(int)branch]}。");
-            }
-
             // 新版五分支但没有 Manifest：必须明确报错，不允许猜。
             bool missingManifestRejected = false;
             try
@@ -459,7 +439,7 @@ internal static class ProImportBehaviorArchitectureTests
             if (!missingManifestRejected)
                 throw new InvalidOperationException("五维融合模型缺少 Manifest 时必须抛出明确异常。");
 
-            // 既不是 4 也不是 5 的融合维度：必须明确报错。
+            // 非五维融合输入必须明确报错。
             bool unknownDimensionRejected = false;
             try
             {
@@ -486,7 +466,7 @@ internal static class ProImportBehaviorArchitectureTests
             bool mismatchRejected = false;
             try
             {
-                ProEnsembleSession.ResolveBranchPaths(fusionPath, FeatureSchema.ProLegacyFusionFeatureCount, out _);
+                ProEnsembleSession.ResolveBranchPaths(fusionPath, 4, out _);
             }
             catch (InvalidOperationException)
             {
@@ -687,7 +667,6 @@ internal static class ProImportBehaviorArchitectureTests
             if (!float.IsFinite(probability) || probability < 0 || probability > 100)
                 throw new InvalidOperationException($"五分支 Pro 推理返回了非法概率 {probability}。");
 
-            AssertLegacyFourBranchModelStillLoads(mlContext, directory, fusionOnnxPath, samples[0]);
 
             Console.WriteLine(
                 $"PASS: 五分支 Pro 模型可训练、导出、按 Manifest 加载并推理（测试样本概率 {probability:F2}%）。");
@@ -698,56 +677,7 @@ internal static class ProImportBehaviorArchitectureTests
         }
     }
 
-    /// <summary>
-    /// 旧版四分支兼容：融合模型只有 4 路输入、不带 Manifest，分支文件沿用旧后缀。
-    /// 推理端必须继续按后缀解析旧分支并给出概率，而不是要求重新训练。
-    /// </summary>
-    private static void AssertLegacyFourBranchModelStillLoads(
-        MLContext mlContext,
-        string directory,
-        string fusionOnnxPath,
-        ProStackingSample sample)
-    {
-        string legacyFusionPath = Path.Combine(directory, "Xdows-Model-Pro-Legacy.onnx");
-        var legacyRows = Enumerable.Range(0, 64)
-            .Select(index => new LegacyProFusionTrainingData
-            {
-                Features = new float[FeatureSchema.ProLegacyFusionFeatureCount],
-                Label = (index & 1) == 0
-            })
-            .ToList();
-        IDataView legacyData = mlContext.Data.LoadFromEnumerable(legacyRows);
-        ITransformer legacyFusion = mlContext.BinaryClassification.Trainers.SdcaLogisticRegression(
-            labelColumnName: nameof(LegacyProFusionTrainingData.Label),
-            featureColumnName: nameof(LegacyProFusionTrainingData.Features)).Fit(legacyData);
-        using (FileStream stream = File.Create(legacyFusionPath))
-            mlContext.Model.ConvertToOnnx(legacyFusion, legacyData, stream);
-
-        foreach (ProBranch branch in ProBranches.Legacy)
-        {
-            File.Copy(
-                Path.Combine(directory, ProBranches.FileNameFor(branch, fusionOnnxPath)),
-                Path.Combine(directory, ProBranches.FileNameFor(branch, legacyFusionPath)));
-        }
-
-        if (ProModelManifest.Exists(legacyFusionPath))
-            throw new InvalidOperationException("旧版兼容测试的前提是模型旁没有 Manifest。");
-
-        using var legacySession = new InferenceSession(legacyFusionPath, ModelInvoker.CreateSessionOptions());
-        int legacyDimension = ProEnsembleSession.ReadFeatureDimension(legacySession);
-        if (legacyDimension != FeatureSchema.ProLegacyFusionFeatureCount)
-            throw new InvalidOperationException($"旧版融合 ONNX 输入维度为 {legacyDimension}，期望 {FeatureSchema.ProLegacyFusionFeatureCount}。");
-
-        using var legacyEnsemble = new ProEnsembleSession(legacyFusionPath, legacyDimension);
-        if (legacyEnsemble.FusionInputCount != FeatureSchema.ProLegacyFusionFeatureCount)
-            throw new InvalidOperationException($"旧版分支会话的融合输入维度为 {legacyEnsemble.FusionInputCount}，期望 {FeatureSchema.ProLegacyFusionFeatureCount}。");
-
-        float legacyProbability = legacyEnsemble.Predict(legacySession, sample.Features);
-        if (!float.IsFinite(legacyProbability) || legacyProbability < 0 || legacyProbability > 100)
-            throw new InvalidOperationException($"旧版四分支 Pro 推理返回了非法概率 {legacyProbability}。");
-
-        Console.WriteLine($"PASS: 无 Manifest 的旧四分支 Pro 模型仍可加载并推理（测试样本概率 {legacyProbability:F2}%）。");
-    }
+    /// <summary>四维融合模型必须拒绝，架构不提供旧版兼容层。</summary>
 
     private static ProModelManifest CreateValidProManifest(string fusionFileName)
     {
@@ -847,11 +777,3 @@ internal static class ProImportBehaviorArchitectureTests
     }
 }
 
-/// <summary>旧版四分支 Pro 模型的融合输入行（4 维），仅用于兼容性测试。</summary>
-internal sealed class LegacyProFusionTrainingData
-{
-    [VectorType(FeatureSchema.ProLegacyFusionFeatureCount)]
-    public float[] Features { get; set; } = Array.Empty<float>();
-
-    public bool Label { get; set; }
-}

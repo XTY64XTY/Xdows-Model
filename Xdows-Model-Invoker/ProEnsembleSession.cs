@@ -6,7 +6,7 @@ namespace Xdows_Model_Invoker;
 
 /// <summary>
 /// Pro Stacking 分支会话：按模型 Manifest 加载分支（新版五分支），
-/// 对没有 Manifest 的旧版四分支模型走兼容路径。加载期完成全部维度与布局校验，
+/// 所有模型通过 Manifest 进行分支布局校验，
 /// 校验失败抛出明确异常，不做静默降级。
 /// </summary>
 internal sealed class ProEnsembleSession : IDisposable
@@ -45,7 +45,7 @@ internal sealed class ProEnsembleSession : IDisposable
 
     /// <summary>
     /// 解析分支模型文件列表。清单存在时严格校验并按清单加载；
-    /// 清单缺失时仅接受旧版四维融合输入（四分支），新版模型必须随附清单。
+    /// 清单缺失时拒绝加载；模型必须随附清单。
     /// 公开给架构测试是刻意的：这是"哪些分支、按什么顺序、从哪加载"的唯一判别点。
     /// </summary>
     internal static string[] ResolveBranchPaths(string fusionModelPath, int fusionInputCount, out ProBranch[] branchKinds)
@@ -76,16 +76,8 @@ internal sealed class ProEnsembleSession : IDisposable
                 $"（{Path.GetFileName(ProModelManifest.ResolvePath(fusionModelPath))}）。请使用训练端同步生成的清单文件。");
         }
 
-        if (fusionInputCount != FeatureSchema.ProLegacyFusionFeatureCount)
-        {
-            throw new InvalidOperationException(
-                $"Pro 融合模型输入维度为 {fusionInputCount}，期望 {FeatureSchema.ProLegacyFusionFeatureCount}（旧版四分支）或 {FeatureSchema.ProFusionFeatureCount}（新版五分支）。");
-        }
-
-        branchKinds = ProBranches.Legacy.ToArray();
-        return branchKinds
-            .Select(branch => ProBranches.PathFor(branch, fusionModelPath))
-            .ToArray();
+        throw new InvalidOperationException(
+            $"Pro 融合模型输入维度为 {fusionInputCount}，期望 {FeatureSchema.ProFusionFeatureCount}（五分支）。");
     }
 
     public float Predict(InferenceSession fusionSession, float[] hybridFeatures)

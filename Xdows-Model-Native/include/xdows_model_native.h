@@ -86,7 +86,7 @@ XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeConfigureThresholds(
     int autoThresholdSelection);
 
 // 按调用方给定的特征向量直接推理，对齐 Managed PredictWithMlNet / RunProbability。
-// Standard 需 299 维、Flash 需 68 维、Pro 可为混合特征（519/5143）或融合向量（4/5）；
+ // Standard 需 299 维、Flash 需 66 维、Pro 为混合特征（5141）或五路融合向量（5）；
 // Adaptive 会话不支持。结果复用 XDOWS_MODEL_NATIVE_SCAN_RESULT，DetectionName 恒为 NULL。
 XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
     void* session,

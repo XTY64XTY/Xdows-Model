@@ -31,7 +31,7 @@
 namespace
 {
     constexpr int kStandardFeatureCount = 299;
-    constexpr int kFlashFeatureCount = 68;
+    constexpr int kFlashFeatureCount = 66;
     constexpr int kProRawStatFeaturesPerSection = 40;
     constexpr int kProRawStatSectionCount = 3;
     constexpr int kProRawStatFeatureCount = kProRawStatFeaturesPerSection * kProRawStatSectionCount;
@@ -53,24 +53,20 @@ namespace
     constexpr int kProMaxTotalApis = 1000000;
     constexpr int kProMaxImportNameBytes = 512;
 
-    // Pro 分支布局。特征是追加式布局：ImportBehavior 接在旧四段之后，
-    // 因此旧版（Schema v2）的偏移与总维度原样保留。分支顺序即融合特征向量的顺序。
-    constexpr int kProImportBehaviorOffset =
-        kStandardFeatureCount + kFlashFeatureCount + kProRawStatFeatureCount + kProStructuralFeatureCount;
-    constexpr int kProLegacyHybridFeatureCount = kProImportBehaviorOffset;
-    constexpr int kProHybridFeatureCount = kProLegacyHybridFeatureCount + kProImportBehaviorFeatureCount;
-    constexpr int kProLegacyBranchCount = 4;
+    // Pro 固定五分支布局：Standard / Flash / RawStat / Structural / ImportBehavior。
+    // 混合向量维度与各分支偏移是固定契约，不再兼容旧四分支布局。
     constexpr int kProBranchCount = 5;
+    constexpr int kProStandardOffset = 0;
+    constexpr int kProFlashOffset = 299;
+    constexpr int kProRawStatOffset = 365;
+    constexpr int kProStructuralOffset = 485;
+    constexpr int kProImportBehaviorOffset = 517;
+    constexpr int kProHybridFeatureCount = 5141;
 
     // Pro 的 FeatureCount 语义是"融合模型输入维度 = 分支数"，而不是混合特征维度。
     constexpr bool IsProFusionBranchCount(int featureCount)
     {
-        return featureCount == kProLegacyBranchCount || featureCount == kProBranchCount;
-    }
-
-    constexpr int ProHybridFeatureCountForBranchCount(int branchCount)
-    {
-        return branchCount == kProBranchCount ? kProHybridFeatureCount : kProLegacyHybridFeatureCount;
+        return featureCount == kProBranchCount;
     }
 
     constexpr size_t kFlashRegionSize = 512ULL * 1024ULL;
@@ -148,7 +144,7 @@ struct PeLayout
         Ort::Env Env;
         Ort::SessionOptions Options;
         std::unique_ptr<Ort::Session> Session;
-        // 分支槽位按新版五分支预留，ProBranchCount 决定实际加载几个（旧版四分支为 4）。
+        // Pro 分支槽位固定为五路，拒绝旧四分支模型。
         std::array<std::unique_ptr<Ort::Session>, kProBranchCount> ProBranchSessions;
         int ProBranchCount = 0;
         std::unique_ptr<NativeSession> AdaptiveFlash;
@@ -180,7 +176,7 @@ Options.SetIntraOpNumThreads(1);
                 // 这里只是构造初值，真实值由 Pro 子会话从融合模型元数据读取。
                 AdaptivePro = std::make_unique<NativeSession>(
                     XdowsModelNativeModePro,
-                    kProLegacyBranchCount,
+                    kProBranchCount,
                     directory / L"Xdows-Model-Pro.onnx");
                 Thresholds.Fixed[0] = g_fixedThresholds[0];
                 Thresholds.Fixed[1] = g_fixedThresholds[1];
@@ -197,8 +193,8 @@ Options.SetIntraOpNumThreads(1);
             FeatureCount = ReadFeatureCount(*Session, FeatureCount);
 
             // Pro 的 FeatureCount 是融合模型输入维度，也就是分支数：
-            // 4 = 旧版四分支（混合特征 519 维），5 = 新版五分支（混合特征 5143 维，含 ImportBehavior）。
-            // 两者之外的维度说明模型与运行库不匹配，直接判定为不可用，不在扫描期静默退化。
+            // Pro 融合模型必须固定为五路输入；不兼容旧四分支模型。
+            // 维度不匹配直接判定为不可用，不在扫描期静默退化。
             if (Mode == XdowsModelNativeModePro && !IsProFusionBranchCount(FeatureCount))
                 throw std::runtime_error("pro-fusion-input-count-unexpected");
 
@@ -221,8 +217,7 @@ Options.SetIntraOpNumThreads(1);
                         throw std::runtime_error("pro-stacking-branch-dimension-mismatch");
                 }
 
-                // 清单存在时必须通过严格校验；五分支模型缺清单同样视为不可用。
-                // 旧版四分支模型没有清单，走兼容路径不校验。
+                // 清单必须通过严格校验；五分支模型缺清单同样视为不可用。
                 std::array<std::pair<int, int>, kProBranchCount> branchLayout{};
                 for (int i = 0; i < ProBranchCount; i++)
                 {
@@ -408,10 +403,12 @@ Options.SetIntraOpNumThreads(1);
 
         if (totalSize > kFlashRegionSize)
         {
+            // 尾部窗口只有开头 kBlockEntropyRegionSize 字节参与块熵统计（AppendFlashFeaturesFromRegions），
+            // 与 Managed 一致只读这一段，大文件不必读满整个区域。
             size_t tailPos = totalSize - kFlashRegionSize;
             stream.seekg(static_cast<std::streamoff>(tailPos), std::ios::beg);
-            tail.resize(kFlashRegionSize);
-            if (!stream.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(kFlashRegionSize)).good())
+            tail.resize(kBlockEntropyRegionSize);
+            if (!stream.read(reinterpret_cast<char*>(tail.data()), static_cast<std::streamsize>(kBlockEntropyRegionSize)).good())
                 return false;
         }
 
@@ -506,6 +503,45 @@ Options.SetIntraOpNumThreads(1);
         return entropy;
     }
 
+    // 定长块（256 / 4096 字节）的熵项 p * log2(p) 只取决于计数：按块大小用同一表达式预先算好查表，
+    // 求和顺序与 ComputeEntropy 相同，结果逐位一致。不满的尾块仍走 ComputeEntropy。
+    template <size_t BlockSize>
+    std::array<double, BlockSize + 1> CreateEntropyTerms()
+    {
+        std::array<double, BlockSize + 1> terms{};
+        double total = static_cast<double>(BlockSize);
+        for (size_t count = 1; count <= BlockSize; count++)
+        {
+            double p = static_cast<double>(count) / total;
+            terms[count] = p * std::log2(p);
+        }
+        return terms;
+    }
+
+    const std::array<double, 257> kEntropyTerms256 = CreateEntropyTerms<256>();
+    const std::array<double, 4097> kEntropyTerms4096 = CreateEntropyTerms<4096>();
+
+    // 块熵：块是满的（currentBlockSize == blockSize，且 blockSize 为 256 或 4096）时按计数查表，
+    // 省掉每个块里上百次 log2；其它情况转给 ComputeEntropy。
+    double ComputeBlockEntropy(const std::array<long long, 256>& counts, size_t blockSize, size_t currentBlockSize)
+    {
+        const double* terms = nullptr;
+        if (currentBlockSize == blockSize)
+            terms = blockSize == 256 ? kEntropyTerms256.data() : blockSize == 4096 ? kEntropyTerms4096.data() : nullptr;
+        if (terms == nullptr)
+            return ComputeEntropy(counts, currentBlockSize);
+
+        double entropy = 0;
+        for (long long count : counts)
+        {
+            if (count <= 0)
+                continue;
+
+            entropy -= terms[static_cast<size_t>(count)];
+        }
+        return entropy;
+    }
+
     // 区域 4096 块熵（等价旧 ComputeBlockEntropyStats；熵只依赖频数，无需逐块 CommonStats）
     void ComputeRegionBlockEntropy(const std::uint8_t* data, size_t length,
                                    size_t blockSize, size_t maxRegionSize,
@@ -535,7 +571,7 @@ Options.SetIntraOpNumThreads(1);
             if ((i + 1) % blockSize == 0 || i == analysisLength - 1)
             {
                 size_t currentBlockSize = (i + 1) - blockStart;
-                double blockEntropy = ComputeEntropy(counts, currentBlockSize);
+                double blockEntropy = ComputeBlockEntropy(counts, blockSize, currentBlockSize);
 
                 minEntropy = std::min(minEntropy, blockEntropy);
                 maxEntropy = std::max(maxEntropy, blockEntropy);
@@ -634,7 +670,7 @@ Options.SetIntraOpNumThreads(1);
                 if ((i + 1) % 256 == 0 || i == length - 1)
                 {
                     size_t blockSize = (i + 1) - block256Index * 256;
-                    double blockEntropy = ComputeEntropy(block256Counts, blockSize);
+                    double blockEntropy = ComputeBlockEntropy(block256Counts, 256, blockSize);
                     if (block256Index == 0)
                         firstEntropy = blockEntropy;
                     if (block256Index == block256Count - 1)
@@ -665,7 +701,7 @@ Options.SetIntraOpNumThreads(1);
                 if ((i + 1) % 4096 == 0 || i == headAnalysisLen - 1)
                 {
                     size_t blockSize = (i + 1) - headBlockIndex * 4096;
-                    double blockEntropy = ComputeEntropy(headCounts, blockSize);
+                    double blockEntropy = ComputeBlockEntropy(headCounts, 4096, blockSize);
                     if (blockEntropy < headMin)
                         headMin = blockEntropy;
                     if (blockEntropy > headMax)
@@ -684,7 +720,7 @@ Options.SetIntraOpNumThreads(1);
                 if ((local + 1) % 4096 == 0 || local == tailAnalysisLen - 1)
                 {
                     size_t blockSize = (local + 1) - tailBlockIndex * 4096;
-                    double blockEntropy = ComputeEntropy(tailCounts, blockSize);
+                    double blockEntropy = ComputeBlockEntropy(tailCounts, 4096, blockSize);
                     if (blockEntropy < tailMin)
                         tailMin = blockEntropy;
                     if (blockEntropy > tailMax)
@@ -1062,8 +1098,6 @@ Options.SetIntraOpNumThreads(1);
             features.push_back(value);
 
         features.push_back(static_cast<float>(lowByteRatio));
-        features.push_back(static_cast<float>(printableAsciiRatio));
-        features.push_back(static_cast<float>(extendedAsciiRatio));
         features.push_back(static_cast<float>(stats.MaxNonZeroRun));
         features.push_back(static_cast<float>(stats.NonZeroRunCount > 0
             ? static_cast<double>(stats.TotalNonZeroRunLength) / stats.NonZeroRunCount
@@ -1888,7 +1922,7 @@ Options.SetIntraOpNumThreads(1);
             return features.size() == kFlashFeatureCount;
         case XdowsModelNativeModePro:
         {
-            // featureCount 是融合模型输入维度（= 分支数）：4 = 旧版四分支，5 = 新版五分支。
+            // featureCount 是融合模型输入维度，必须为固定五分支。
             if (!IsProFusionBranchCount(featureCount))
                 return false;
 
@@ -1897,9 +1931,8 @@ Options.SetIntraOpNumThreads(1);
             AppendFlashFeaturesFromUnified(bytes, unified, features);
             AppendProRawStatFeatures(bytes, features);
             AppendProStructuralFeatures(bytes, features);
-            if (featureCount == kProBranchCount)
-                AppendProImportBehaviorFeatures(bytes, features);
-            return features.size() == static_cast<size_t>(ProHybridFeatureCountForBranchCount(featureCount));
+            AppendProImportBehaviorFeatures(bytes, features);
+            return features.size() == static_cast<size_t>(kProHybridFeatureCount);
         }
         default:
             AppendStandardFeatures(bytes, features);
@@ -1916,7 +1949,7 @@ Options.SetIntraOpNumThreads(1);
         case XdowsModelNativeModePro:
             // Pro 的 FeatureCount 是"融合模型输入维度 = 分支数"，真实值总是从融合模型元数据读取。
             // 这里的返回值只在模型连 Features 输入都读不出来时兜底，此时构造期会判定为不可用并抛错。
-            return kProLegacyBranchCount;
+            return 0;
         case XdowsModelNativeModeAdaptive:
             return 0;
         default:
@@ -2060,11 +2093,10 @@ Options.SetIntraOpNumThreads(1);
 
     // ---------------------------------------------------------------------------------
     // Pro 模型清单（Schema v1）严格校验，逐项对齐 Managed `ProModelManifest.Validate`。
-    // 任何不符都返回 false，由调用方转成 pro-manifest-invalid 使 Initialize 失败，不做静默降级；
-    // 旧版四分支模型（fusionInputCount == 4）没有清单，走兼容路径直接视为通过。
+    // 任何不符都返回 false，由调用方转成 pro-manifest-invalid 使 Initialize 失败，不做静默降级。
     // ---------------------------------------------------------------------------------
     constexpr int kProManifestSchemaVersion = 1;
-    constexpr int kProFeatureSchemaVersion = 3;
+    constexpr int kProFeatureSchemaVersion = 4;
 
     struct ProManifestFields
     {
@@ -2341,13 +2373,16 @@ Options.SetIntraOpNumThreads(1);
                                     int branchCount,
                                     const std::array<std::pair<int, int>, kProBranchCount>& branchLayout)
     {
+        if (fusionInputCount != kProBranchCount || branchCount != kProBranchCount)
+            return false;
+
         std::filesystem::path manifestPath = fusionModelPath.parent_path() /
             (fusionModelPath.stem().wstring() + L".manifest.json");
 
         if (!std::filesystem::exists(manifestPath))
         {
-            // 旧版四分支模型没有清单，走兼容路径；新版五分支模型必须随附清单。
-            return fusionInputCount != kProBranchCount;
+            // 固定五分支模型必须随附清单。
+            return false;
         }
 
         std::ifstream input(manifestPath, std::ios::binary);
@@ -2770,9 +2805,8 @@ Options.SetIntraOpNumThreads(1);
         if (session->Mode != XdowsModelNativeModePro || !IsProFusionBranchCount(session->FeatureCount))
             return RunOnnxSession(session->Session.get(), session->FeatureCount, features, probability, error);
 
-        const int branchCount = session->FeatureCount;
-        const int expectedHybridFeatureCount = ProHybridFeatureCountForBranchCount(branchCount);
-        if (features.size() != static_cast<size_t>(expectedHybridFeatureCount))
+        const int branchCount = kProBranchCount;
+        if (features.size() != static_cast<size_t>(kProHybridFeatureCount))
         {
             error = L"pro-hybrid-feature-count-mismatch";
             return false;
@@ -2780,10 +2814,10 @@ Options.SetIntraOpNumThreads(1);
 
         // 分支偏移即融合特征向量的顺序：Standard / Flash / RawStat / Structural / ImportBehavior。
         const std::array<size_t, kProBranchCount> offsets{
-            0,
-            kStandardFeatureCount,
-            kStandardFeatureCount + kFlashFeatureCount,
-            kStandardFeatureCount + kFlashFeatureCount + kProRawStatFeatureCount,
+            kProStandardOffset,
+            kProFlashOffset,
+            kProRawStatOffset,
+            kProStructuralOffset,
             kProImportBehaviorOffset };
 
         // T5：与 Managed ProEnsembleSession.Parallel.For 对齐，各分支 session 并行推理。
@@ -2861,9 +2895,7 @@ Options.SetIntraOpNumThreads(1);
         features.insert(features.end(), flashFeatures.begin(), flashFeatures.end());
         AppendProRawStatFeatures(bytes, features);
         AppendProStructuralFeatures(bytes, features);
-        // 新版五分支模型才带 ImportBehavior 段；旧版四分支模型保持 519 维输入不变。
-        if (session->AdaptivePro->FeatureCount == kProBranchCount)
-            AppendProImportBehaviorFeatures(bytes, features);
+        AppendProImportBehaviorFeatures(bytes, features);
         if (!RunOnnx(session->AdaptivePro.get(), features, probability, error))
             return false;
         finalMode = XdowsModelNativeModePro;
@@ -3124,8 +3156,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
         return XdowsModelNativeStatusInvalidArgument;
     }
 
-    // Pro 有两种合法形态：融合向量（= 分支数）直跑融合模型；
-    // 混合特征（519/5143）由 RunOnnx 内部按分支切分后再融合。
+    // Pro 支持五维融合概率向量直跑融合模型，或固定 5141 维混合向量按分支推理。
     bool proFusionVector = false;
     if (nativeSession->Mode == XdowsModelNativeModePro)
     {
@@ -3133,7 +3164,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
         {
             proFusionVector = true;
         }
-        else if (featureCount != kProHybridFeatureCount && featureCount != kProLegacyHybridFeatureCount)
+        else if (featureCount != kProHybridFeatureCount)
         {
             SetError(result, XdowsModelNativeStatusInvalidArgument, L"pro-feature-count-mismatch", inputSize);
             return XdowsModelNativeStatusInvalidArgument;
