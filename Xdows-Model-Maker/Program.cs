@@ -6,22 +6,6 @@ namespace Xdows_Model_Maker;
 
 internal class Program
 {
-    private enum MenuItemType
-    {
-        Header,
-        Checkbox,
-        Action
-    }
-
-    private class MenuItem
-    {
-        public string Text { get; set; } = "";
-        public MenuItemType Type { get; set; }
-        public bool IsChecked { get; set; }
-        public Action? Action { get; set; }
-        public Func<bool>? IsEnabled { get; set; }
-    }
-
     private static void Main(string[] args)
     {
         // 必须在任何 Console 输出之前切换为 UTF-8，否则缓存的 TextWriter 会用旧代码页编码，
@@ -44,86 +28,35 @@ internal class Program
             return;
         }
 
-        DrawBanner();
-
-        WriteColored("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n", ConsoleColor.DarkGray);
-
-        var menuItems = new List<MenuItem>
+        if (Console.IsInputRedirected)
         {
-            new() { Text = "特征训练", Type = MenuItemType.Header },
-            new() { Text = "Flash 模型", Type = MenuItemType.Checkbox, IsChecked = false },
-            new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = false },
-            new() { Text = "", Type = MenuItemType.Header },
-            new() { Text = "开始训练", Type = MenuItemType.Action },
-            new() { Text = "", Type = MenuItemType.Header },
-            new() { Text = "样本清洗", Type = MenuItemType.Header },
-            new() { Text = "含Pro兼容性检查", Type = MenuItemType.Checkbox, IsChecked = false },
-            new() { Text = "", Type = MenuItemType.Header },
-            new() { Text = "开始清洗", Type = MenuItemType.Action },
-            new() { Text = "", Type = MenuItemType.Header },
-            new() { Text = "其它选项", Type = MenuItemType.Header },
-            new() { Text = "复制产物到调用器", Type = MenuItemType.Action },
-            new() { Text = "退出程序", Type = MenuItemType.Action }
-        };
-
-        int selectedIndex = 1;
-        bool exitMenu = false;
-
-        while (!exitMenu)
-        {
-            DrawMenu(menuItems, selectedIndex);
-
-            var key = Console.ReadKey(intercept: true);
-            switch (key.Key)
-            {
-                case ConsoleKey.UpArrow:
-                    selectedIndex = GetPreviousSelectableIndex(menuItems, selectedIndex);
-                    break;
-                case ConsoleKey.DownArrow:
-                    selectedIndex = GetNextSelectableIndex(menuItems, selectedIndex);
-                    break;
-                case ConsoleKey.Enter:
-                    var item = menuItems[selectedIndex];
-                    switch (item.Type)
-                    {
-                        case MenuItemType.Checkbox:
-                            item.IsChecked = !item.IsChecked;
-                            break;
-                        case MenuItemType.Action:
-                            if (item.Text == "开始训练")
-                            {
-                                var config = new TrainingConfig();
-                                ExecuteTraining(config, menuItems);
-                                exitMenu = true;
-                            }
-                            else if (item.Text == "开始清洗")
-                            {
-                                var config = new TrainingConfig();
-                                ExecuteCleaning(config, menuItems);
-                                exitMenu = true;
-                            }
-                            else if (item.Text == "复制产物到调用器")
-                            {
-                                Console.WriteLine();
-                                TrainingOutputCopier.CopyToInvokerSource();
-                                Console.WriteLine("\n按任意键返回菜单...");
-                                Console.ReadKey();
-                            }
-                            else if (item.Text == "退出程序")
-                            {
-                                exitMenu = true;
-                            }
-                            break;
-                    }
-                    break;
-                case ConsoleKey.Escape:
-                    exitMenu = true;
-                    break;
-            }
+            Console.WriteLine(NonInteractiveUsage);
+            return;
         }
 
-        Console.WriteLine("\n按任意键退出...");
-        Console.ReadKey();
+        var config = new TrainingConfig();
+        var menu = new TrainingMenu(config);
+        while (true)
+        {
+            switch (menu.ReadAction())
+            {
+                case TrainingMenu.Item.Train:
+                    ExecuteTraining(config, menu.TrainFlash, menu.TrainPro);
+                    return;
+                case TrainingMenu.Item.Clean:
+                    ExecuteCleaning(config, menu.CheckPro);
+                    Console.WriteLine("\n按任意键退出...");
+                    Console.ReadKey(intercept: true);
+                    return;
+                case TrainingMenu.Item.Copy:
+                    TrainingOutputCopier.CopyToInvokerSource();
+                    Console.WriteLine("\n按任意键返回菜单...");
+                    Console.ReadKey(intercept: true);
+                    break;
+                case TrainingMenu.Item.Exit:
+                    return;
+            }
+        }
     }
 
     private const string NonInteractiveUsage =
@@ -151,12 +84,9 @@ internal class Program
         if (request.FeatureCacheFolder != null)
             config.FeatureCacheFolder = request.FeatureCacheFolder;
 
-        var menuItems = new List<MenuItem> { new() { Text = "特征训练", Type = MenuItemType.Header } };
-        foreach (string model in request.Models)
-            menuItems.Add(new() { Text = model + " 模型", Type = MenuItemType.Checkbox, IsChecked = true });
-
         // 训练失败或中途中断时不复制产物：否则会把过期/截断的模型覆盖进受版本管理的 Models 目录。
-        if (!ExecuteTraining(config, menuItems, DescribeNonInteractiveRequest(request, config)))
+        if (!ExecuteTraining(config, request.Models.Contains("Flash"), request.Models.Contains("Pro"),
+                DescribeNonInteractiveRequest(request, config)))
         {
             Environment.ExitCode = 1;
             Console.WriteLine("训练未全部成功，已跳过产物复制。");
@@ -230,170 +160,8 @@ internal class Program
                $"特征缓存目录: {config.FeatureCacheFolder}，参数: {(request.NoCopy ? "--no-copy" : "无")}";
     }
 
-    private static bool ColorsEnabled => !Console.IsOutputRedirected;
-
-    private static void WriteColored(string text, ConsoleColor color)
+    private static bool ExecuteTraining(TrainingConfig config, bool trainFlash, bool trainPro, string? commandLine = null)
     {
-        if (!ColorsEnabled)
-        {
-            Console.WriteLine(text);
-            return;
-        }
-
-        ConsoleColor previous = Console.ForegroundColor;
-        Console.ForegroundColor = color;
-        Console.WriteLine(text);
-        Console.ForegroundColor = previous;
-    }
-
-    private static void WriteMenuLine(string prefix, string text, ConsoleColor color, bool selected)
-    {
-        if (!ColorsEnabled)
-        {
-            Console.WriteLine($"{prefix}{text}");
-            return;
-        }
-
-        ConsoleColor previousForeground = Console.ForegroundColor;
-        ConsoleColor previousBackground = Console.BackgroundColor;
-        if (selected)
-        {
-            Console.BackgroundColor = ConsoleColor.DarkCyan;
-            Console.ForegroundColor = ConsoleColor.White;
-        }
-        else
-        {
-            Console.ForegroundColor = color;
-        }
-
-        Console.WriteLine($"{prefix}{text}");
-        Console.ForegroundColor = previousForeground;
-        Console.BackgroundColor = previousBackground;
-    }
-
-    private static void DrawBanner()
-    {
-        const string border = "================================================================";
-        WriteGradientLine(border, 0);
-        WriteGradientLine(@" __  __   _                      __  __           _      _ ", 1);
-        WriteGradientLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |", 2);
-        WriteGradientLine(@"  \  // _` |/ _ \ \ /\ / / __|  | |\/| |/ _ \ / _` |/ _ \ |", 3);
-        WriteGradientLine(@"  /  \ (_| | (_) \ V  V /\__ \  | |  | | (_) | (_| |  __/ |", 4);
-        WriteGradientLine(@" /_/\_\__,_|\___/ \_/\_/ |___/  |_|  |_|\___/ \__,_|\___|_|", 5);
-        WriteColored("\n                                                  —— By Shiyi", ConsoleColor.DarkGray);
-        WriteGradientLine(border, 6);
-    }
-
-    private static void WriteGradientLine(string text, int lineIndex)
-    {
-        if (!ColorsEnabled)
-        {
-            Console.WriteLine(text);
-            return;
-        }
-
-        Console.WriteLine(TrainingUi.GradientLine(text, lineIndex));
-    }
-
-    private static void ClearConsole()
-    {
-        // 清除整个屏幕缓冲区，包括滚动区域
-        Console.Clear();
-
-        // 尝试清除滚动缓冲区（Windows 特定）
-        try
-        {
-            if (OperatingSystem.IsWindows())
-            {
-                // 使用 ANSI 转义序列清除屏幕和滚动缓冲区
-                Console.Write("\x1b[3J");
-                Console.Write("\x1b[H");
-            }
-        }
-        catch
-        {
-            // 如果 ANSI 转义序列不支持，忽略错误
-        }
-    }
-
-    private static void DrawMenu(List<MenuItem> items, int selectedIndex)
-    {
-        // 清除整个屏幕缓冲区（包括滚动区域）
-        ClearConsole();
-
-        // 重新绘制标题
-        DrawBanner();
-        WriteColored("\n（↑ ↓ 选择，Enter 确定/切换选中状态）\n", ConsoleColor.DarkGray);
-
-        // 绘制菜单项
-        for (int i = 0; i < items.Count; i++)
-        {
-            var item = items[i];
-            bool isSelected = i == selectedIndex;
-
-            if (item.Type == MenuItemType.Header)
-            {
-                if (!string.IsNullOrEmpty(item.Text))
-                {
-                    WriteColored($"{item.Text}", ConsoleColor.Yellow);
-                }
-                else
-                {
-                    Console.WriteLine();
-                }
-            }
-            else if (item.Type == MenuItemType.Checkbox)
-            {
-                string checkbox = item.IsChecked ? "[√]" : "[ ]";
-                string prefix = isSelected ? "> " : "  ";
-                ConsoleColor color = item.IsChecked ? ConsoleColor.Green : ConsoleColor.Gray;
-                WriteMenuLine(prefix, $"{checkbox} {item.Text}", color, isSelected);
-            }
-            else if (item.Type == MenuItemType.Action)
-            {
-                string prefix = isSelected ? "> " : "  ";
-                WriteMenuLine(prefix, item.Text, ConsoleColor.White, isSelected);
-            }
-        }
-    }
-
-    private static int GetPreviousSelectableIndex(List<MenuItem> items, int currentIndex)
-    {
-        int index = currentIndex;
-        do
-        {
-            index--;
-            if (index < 0) index = items.Count - 1;
-        } while (items[index].Type == MenuItemType.Header && index != currentIndex);
-        return index;
-    }
-
-    private static int GetNextSelectableIndex(List<MenuItem> items, int currentIndex)
-    {
-        int index = currentIndex;
-        do
-        {
-            index++;
-            if (index >= items.Count) index = 0;
-        } while (items[index].Type == MenuItemType.Header && index != currentIndex);
-        return index;
-    }
-
-    private static bool IsChecked(List<MenuItem> menuItems, string text)
-    {
-        foreach (var item in menuItems)
-        {
-            if (item.Type == MenuItemType.Checkbox && item.Text == text)
-                return item.IsChecked;
-        }
-        return false;
-    }
-
-    private static bool ExecuteTraining(TrainingConfig config, List<MenuItem> menuItems, string? commandLine = null)
-    {
-        bool trainFlash = IsChecked(menuItems, "Flash 模型");
-        bool trainPro = IsChecked(menuItems, "Pro 模型");
-
         if (!trainFlash && !trainPro)
         {
             Console.WriteLine("\n请至少选择一个模型进行训练！");
@@ -512,9 +280,6 @@ internal class Program
 
                 totalStopwatch.Stop();
                 TrainingUi.Summary(outcomes, totalStopwatch.Elapsed, data.Count);
-                // 交互训练由界面驱动等待按键，提示留在训练输出区域并持续刷新。
-                if (commandLine == null)
-                    TrainingUi.WaitForKey("训练结束，按任意键退出...");
                 // 所有选中模型都成功才算训练成功：任一模型失败时产物可能缺失或过期。
                 return outcomes.Count == selectedModels.Count && outcomes.All(outcome => outcome.Succeeded);
             }
@@ -526,7 +291,7 @@ internal class Program
         }
         finally
         {
-            TrainingUi.EndSession();
+            TrainingUi.EndSession(commandLine == null ? "训练结束，按任意键退出..." : null);
         }
     }
 
@@ -543,10 +308,8 @@ internal class Program
             Console.WriteLine(string.Join("  |  ", samples.Skip(index).Take(2).Select(predict)));
     }
 
-    private static void ExecuteCleaning(TrainingConfig config, List<MenuItem> menuItems)
+    private static void ExecuteCleaning(TrainingConfig config, bool proCheck)
     {
-        bool proCheck = IsChecked(menuItems, "含Pro兼容性检查");
-
         try
         {
             if (proCheck)

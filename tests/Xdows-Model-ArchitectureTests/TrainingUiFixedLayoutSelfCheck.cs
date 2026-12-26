@@ -17,7 +17,6 @@ internal static class TrainingUiFixedLayoutSelfCheck
     private const string Reset = "\x1b[0m";
     private const string RestoreCursor = "\x1b[?25h";
     private const string FrameEnd = "\x1b[0m\x1b[0J";
-    private const string LogHintPrefix = "训练日志已保存至: ";
 
     /// <summary>
     /// 运行自检。结论写入 <c>capturePath + ".result.txt"</c>（隐藏窗口里 stdout/stderr 都看不到）：
@@ -90,10 +89,9 @@ internal static class TrainingUiFixedLayoutSelfCheck
         TrainingUi.Success($"ML.NET 模型已保存至: {config.ProModelPath}");
         TrainingUi.StageEnd("Pro", true, TimeSpan.FromSeconds(4));
         outcomes.Add(new TrainingModelOutcome("Pro", true, TimeSpan.FromSeconds(4), config.ProModelPath, config.ProOnnxPath));
-        TrainingUi.Summary(outcomes, TimeSpan.FromSeconds(6), 100);
-        TrainingUi.WaitForKey("训练结束，按任意键退出...");
+        TrainingUi.Summary(outcomes, TimeSpan.FromSeconds(6), 46);
         Thread.Sleep(700); // 让系统占用采样至少重绘一次，确认定时器与日志渲染能共存
-        TrainingUi.EndSession();
+        TrainingUi.EndSession("训练结束，按任意键退出...");
 
         Thread.Sleep(700); // 任何残留的延迟渲染 / 采样回调都会在这段窗口里暴露
         Console.SetOut(console);
@@ -123,6 +121,8 @@ internal static class TrainingUiFixedLayoutSelfCheck
 
         // 3. 收尾帧内容：摘要、阶段标记、阶段耗时与路径文件名都在，已结束的进度行不残留。
         string plain = TrainingUi.StripAnsi(finalFrame.Replace("\x1b[K", "").Replace(FrameEnd, ""));
+        // 窄屏下日志文件名在下一行，去掉目录分隔符和文件名之间的行尾填充与缩进。
+        plain = Regex.Replace(plain, @"(?<=training-logs\\) +(?=training-)", "");
         foreach (string expected in new[]
                  {
                      "训练摘要", "✗ Flash", "✓ Pro", "本阶段", "00:04",

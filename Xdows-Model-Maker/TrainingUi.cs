@@ -1,19 +1,17 @@
-using System.Diagnostics;
 using System.Text;
 using Xdows_Model_Config;
 
 namespace Xdows_Model_Maker;
 
 /// <summary>
-/// 训练流程专用控制台界面：与主菜单一致的全屏固定布局
-/// （渐变标题栏 + 会话信息框 + 阶段状态 + 滚动日志区）。
+/// 训练流程专用控制台界面：固定会话状态与进度，按终端宽度排列日志和系统占用。
 /// 训练期间各模块的 Console 输出会进入日志区并按语义着色；
 /// 输出被重定向或终端过小时退化为纯文本流式输出。
 /// </summary>
 internal static class TrainingUi
 {
-    private const string Reset = "\x1b[0m";
-    private const string Bold = "\x1b[1m";
+    internal const string Reset = "\x1b[0m";
+    internal const string Bold = "\x1b[1m";
     private const string Dim = "\x1b[2m";
     private const int RuleWidth = 64;
     private const int RightPaneWidth = 34;
@@ -45,6 +43,7 @@ internal static class TrainingUi
     private static int _loadWhiteDone;
     private static int _loadWhiteTotal;
     private static DateTime _sessionStartUtc;
+    private static TimeSpan? _sessionElapsed;
     private static DateTime? _stageStartUtc;
     private static TimeSpan _stageElapsed;
     private static SystemUsageMonitor? _usageMonitor;
@@ -63,53 +62,59 @@ internal static class TrainingUi
     public static bool IsSessionActive => _sessionActive;
 
     private static string Fg(byte r, byte g, byte b) => $"\x1b[38;2;{r};{g};{b}m";
-    private static readonly string Accent = Fg(125, 211, 252);
+    internal static readonly string Accent = Fg(125, 211, 252);
     private static readonly string Violet = Fg(192, 132, 252);
-    private static readonly string Green = Fg(52, 211, 153);
-    private static readonly string Amber = Fg(251, 191, 36);
+    internal static readonly string Green = Fg(52, 211, 153);
+    internal static readonly string Amber = Fg(251, 191, 36);
     private static readonly string Red = Fg(248, 113, 113);
-    private static readonly string Slate = Fg(148, 163, 184);
-    private static readonly string Soft = Fg(203, 213, 225);
-    private static readonly string Plain = Fg(226, 232, 240);
+    internal static readonly string Slate = Fg(148, 163, 184);
+    internal static readonly string Soft = Fg(203, 213, 225);
+    internal static readonly string Plain = Fg(226, 232, 240);
+    private static readonly string Rule = Fg(71, 85, 105);
 
-    public static string GradientLine(string text, int lineIndex)
+    internal const int BannerWidth = 64;
+    private static readonly string[] Wordmark =
+    [
+        $@"{Accent} __  __   _                    {Green}  __  __           _      _ {Reset}",
+        $@"{Accent} \ \/ /__| | _____      _____  {Green} |  \/  | ___   __| | ___| |{Reset}",
+        $@"{Accent}  \  // _` |/ _ \ \ /\ / / __| {Green} | |\/| |/ _ \ / _` |/ _ \ |{Reset}",
+        $@"{Accent}  /  \ (_| | (_) \ V  V /\__ \ {Green} | |  | | (_) | (_| |  __/ |{Reset}",
+        $@"{Accent} /_/\_\__,_|\___/ \_/\_/ |___/ {Green} |_|  |_|\___/ \__,_|\___|_|{Reset}"
+    ];
+
+    internal static IEnumerable<string> Banner(int width, bool framed)
     {
-        if (!ColorsEnabled)
-            return text;
-
-        int width = Math.Max(1, text.Length);
-        var builder = new StringBuilder(text.Length * 20);
-        for (int column = 0; column < text.Length; column++)
+        string indent = new(' ', (width - BannerWidth) / 2);
+        string border = $"{indent}{Rule}{new string('─', BannerWidth)}{Reset}";
+        if (framed)
+            yield return border;
+        foreach (string line in Wordmark)
+            yield return indent + "  " + line;
+        if (framed)
         {
-            if (text[column] == ' ')
-            {
-                builder.Append(' ');
-                continue;
-            }
-            double hue = (column * 360.0 / width + lineIndex * 18.0) % 360.0;
-            (int r, int g, int b) = HueToRgb(hue, 0.85, 0.62);
-            builder.Append($"\x1b[38;2;{r};{g};{b}m{text[column]}");
+            yield return string.Empty;
+            yield return $"{indent}{Slate}{"By Shiyi",62}{Reset}";
+            yield return border;
         }
-        builder.Append(Reset);
-        return builder.ToString();
     }
 
-    public static (int R, int G, int B) HueToRgb(double hue, double saturation, double lightness)
+    internal static string Header(int width, string title, string detail)
     {
-        double c = (1 - Math.Abs(2 * lightness - 1)) * saturation;
-        double h = hue / 60.0;
-        double x = c * (1 - Math.Abs(h % 2 - 1));
-        double r = 0, g = 0, b = 0;
-        if (h < 1) { r = c; g = x; }
-        else if (h < 2) { r = x; g = c; }
-        else if (h < 3) { g = c; b = x; }
-        else if (h < 4) { g = x; b = c; }
-        else if (h < 5) { r = x; b = c; }
-        else { r = c; b = x; }
-        double m = lightness - c / 2.0;
-        return ((int)Math.Round((r + m) * 255),
-                (int)Math.Round((g + m) * 255),
-                (int)Math.Round((b + m) * 255));
+        string brand = $"{Green}▌ {Bold}{Accent}Xdows {Green}Model{Reset}";
+        string full = $"{brand} {Slate}/{Reset} {Bold}{Plain}{title}{Reset}";
+        return Pair(width, VisibleLength(full) + VisibleLength(detail) + 2 <= width ? full : brand, detail);
+    }
+
+    internal static string Pair(int width, string left, string right)
+    {
+        int gap = width - VisibleLength(left) - VisibleLength(right);
+        return gap < 1 ? TruncateAnsi(left, width) : left + new string(' ', gap) + right;
+    }
+
+    internal static string Section(int width, string title)
+    {
+        string label = $"{Accent}── {Bold}{title}{Reset} ";
+        return $"{label}{Rule}{new string('─', Math.Max(0, width - VisibleLength(label)))}{Reset}";
     }
 
     public static void BeginSession()
@@ -122,16 +127,18 @@ internal static class TrainingUi
         OriginalError = Console.Error;
         StageStates.Clear();
         LogLines.Clear();
+        _lastFrame = null;
         _progressText = "";
         _currentStage = "准备中…";
         _loadingCompleted = false;
         _infoBlackCount = 0;
         _infoWhiteCount = 0;
         _loadBlackDone = 0;
-        _loadBlackTotal = 0;
+        _loadBlackTotal = -1;
         _loadWhiteDone = 0;
-        _loadWhiteTotal = 0;
+        _loadWhiteTotal = -1;
         _sessionStartUtc = DateTime.UtcNow;
+        _sessionElapsed = null;
         _stageStartUtc = null;
         _stageElapsed = TimeSpan.Zero;
         _cpuPercent = null;
@@ -157,7 +164,7 @@ internal static class TrainingUi
 
         if (_fixedLayout)
         {
-            OriginalOut.Write("\x1b[?25l\x1b[2J\x1b[3J\x1b[H");
+            OriginalOut.Write("\x1b[?25l\x1b[2J\x1b[H");
             OriginalOut.Flush();
             _usageMonitor = new SystemUsageMonitor();
             _usageMonitor.Sample();
@@ -220,7 +227,7 @@ internal static class TrainingUi
         }
     }
 
-    public static void EndSession()
+    public static void EndSession(string? exitPrompt = null)
     {
         lock (Gate)
         {
@@ -261,18 +268,21 @@ internal static class TrainingUi
             Console.SetError(OriginalError);
             // 会话日志归档（流式模式同样生效）：此时摘要等收尾日志都已落入 LogLines。
             string logDirectory = Path.Combine(AppContext.BaseDirectory, "training-logs");
-            string? logPath = WriteLogFile(logDirectory);
+            string? logPath = WriteLogFile(logDirectory, includeHint: true);
             if (logPath != null)
             {
-                AppendLogCore($"  {Slate}训练日志已保存至: {CompactDisplayPath(logPath)}{Reset}");
-                string? updatedLogPath = WriteLogFile(logDirectory);
-                if (updatedLogPath != null && !string.Equals(updatedLogPath, logPath, StringComparison.OrdinalIgnoreCase))
+                string hint = LogHint(logPath);
+                if (_fixedLayout && VisibleLength(hint) > _frameWidth)
                 {
-                    try { File.Delete(logPath); }
-                    catch (IOException) { /* 旧版归档文件清理失败不影响会话结束。 */ }
-                    logPath = updatedLogPath;
+                    int split = hint.LastIndexOf(Path.DirectorySeparatorChar) + 1;
+                    AppendLogCore($"{Slate}{hint[..split]}{Reset}");
+                    AppendLogCore($"    {Plain}{hint[split..]}{Reset}");
                 }
+                else
+                    AppendLogCore($"{Slate}{hint}{Reset}");
             }
+            if (exitPrompt != null)
+                AppendLogCore($"  {Amber}{exitPrompt}{Reset}");
             if (_fixedLayout)
             {
                 // 收尾帧同步绘制一次：摘要、日志路径与按键提示均留在训练输出区域。
@@ -283,13 +293,22 @@ internal static class TrainingUi
             }
             OriginalOut.Flush();
         }
+
+        if (exitPrompt != null && !Console.IsInputRedirected && !Console.IsOutputRedirected)
+        {
+            try { Console.ReadKey(intercept: true); }
+            catch (InvalidOperationException) { /* 终端已关闭。 */ }
+        }
     }
+
+    private static string LogHint(string path) =>
+        $"  训练日志已保存至: {Path.Combine("…", "training-logs", Path.GetFileName(path))}";
 
     /// <summary>
     /// 把本次会话的日志（去掉 ANSI 颜色序列）归档到 <paramref name="directory"/> 下的
     /// training-yyyyMMdd-HHmmss.log；没有日志或 IO 失败时返回 null，不影响训练流程。
     /// </summary>
-    internal static string? WriteLogFile(string directory)
+    internal static string? WriteLogFile(string directory, bool includeHint = false)
     {
         try
         {
@@ -297,7 +316,8 @@ internal static class TrainingUi
                 return null;
             Directory.CreateDirectory(directory);
             string path = Path.Combine(directory, $"training-{DateTime.Now:yyyyMMdd-HHmmss}.log");
-            File.WriteAllLines(path, LogLines.Select(StripAnsi), new UTF8Encoding(false));
+            IEnumerable<string> lines = LogLines.Select(StripAnsi);
+            File.WriteAllLines(path, includeHint ? lines.Append(LogHint(path)) : lines, new UTF8Encoding(false));
             return path;
         }
         catch
@@ -373,9 +393,9 @@ internal static class TrainingUi
             _headerStarted = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss");
             _loadingCompleted = false;
             _loadBlackDone = 0;
-            _loadBlackTotal = 0;
+            _loadBlackTotal = -1;
             _loadWhiteDone = 0;
-            _loadWhiteTotal = 0;
+            _loadWhiteTotal = -1;
         }
 
         if (!_fixedLayout)
@@ -419,7 +439,7 @@ internal static class TrainingUi
             _progressText = "";
             if (_stageStartUtc != null)
             {
-                // 阶段已结束：右栏改为显示该阶段的最终耗时，不再继续计时。
+                // 阶段结束后保留最终耗时。
                 _stageElapsed = elapsed;
                 _stageStartUtc = null;
             }
@@ -427,21 +447,6 @@ internal static class TrainingUi
                 AppendLogCore($"  {Red}✗ {failureMessage}{Reset}");
             if (_fixedLayout)
                 Render();
-        }
-    }
-
-    public static void WaitForKey(string message)
-    {
-        AppendLog($"  {Amber}{message}{Reset}");
-        if (Console.IsInputRedirected || Console.IsOutputRedirected)
-            return;
-        try
-        {
-            Console.ReadKey(intercept: true);
-        }
-        catch (InvalidOperationException)
-        {
-            // 没有可读取的交互控制台时不阻止训练流程退出。
         }
     }
 
@@ -469,12 +474,31 @@ internal static class TrainingUi
                 if (outcome.Succeeded)
                 {
                     if (outcome.Metrics is TrainingMetrics metrics)
-                        AppendLogCore($"      AUC {metrics.Auc:P4}  TPR {metrics.TruePositiveRate:P4}  FPR {metrics.FalsePositiveRate:P4}  阈值 {metrics.Threshold:F2}%  代价 {metrics.Cost:F1}");
+                    {
+                        string rates = $"AUC {metrics.Auc:P4}  TPR {metrics.TruePositiveRate:P4}";
+                        string errors = $"FPR {metrics.FalsePositiveRate:P4}";
+                        string threshold = $"阈值 {metrics.Threshold:F2}%  代价 {metrics.Cost:F1}";
+                        if (_fixedLayout && LogWidth < VisibleLength($"      {rates}  {errors}  {threshold}"))
+                        {
+                            AppendLogCore($"    {rates}");
+                            AppendLogCore($"    {errors}");
+                            AppendLogCore($"    {threshold}");
+                        }
+                        else
+                            AppendLogCore($"      {rates}  {errors}  {threshold}");
+                    }
                     AppendLogCore($"      {Slate}ML.NET{Reset} {Soft}{CompactDisplayPath(outcome.ModelPath)}{Reset}");
                     AppendLogCore($"      {Slate}ONNX  {Reset} {Soft}{CompactDisplayPath(outcome.OnnxPath)}{Reset}");
                 }
             }
-            _currentStage = "全部完成";
+            _sessionElapsed = DateTime.UtcNow - _sessionStartUtc;
+            int passed = outcomes.Count(outcome => outcome.Succeeded);
+            int failed = outcomes.Count - passed;
+            _currentStage = outcomes.Count == 0 ? $"{Amber}未完成训练" :
+                failed == 0 ? $"{Green}全部成功  {passed}/{outcomes.Count}" :
+                passed == 0 ? $"{Red}训练失败  {failed} 个失败" :
+                $"{Amber}部分失败  {passed} 成功 · {failed} 失败";
+            _progressText = "";
             if (_fixedLayout)
                 Render();
         }
@@ -540,6 +564,7 @@ internal static class TrainingUi
     }
 
     private static string Pos(int row) => $"\x1b[{row};1H";
+    private static int LogWidth => _frameWidth >= MinTwoColumnWidth ? _frameWidth - RightPaneGap - RightPaneWidth : _frameWidth;
 
     private static void Render()
     {
@@ -578,40 +603,52 @@ internal static class TrainingUi
                 return;
 
             bool twoColumn = _frameWidth >= MinTwoColumnWidth;
-            int rightWidth = twoColumn ? RightPaneWidth : 0;
-            // 左栏占用右栏之外的剩余宽度（不再固定 64 列），单栏模式下占满整行。
-            int leftWidth = twoColumn ? _frameWidth - RightPaneGap - rightWidth : _frameWidth;
-            int totalWidth = twoColumn ? leftWidth + RightPaneGap + rightWidth : leftWidth;
-
-            var frame = new StringBuilder(16384);
-            frame.Append("\x1b[?25l\x1b[H");
-            int row = 1;
-
-            // 1. 渐变标题栏（内容固定，只生成一次：每帧约 290 个颜色序列）
-            _banner ??= BuildBanner();
-            foreach (string line in _banner)
-                frame.Append(Pos(row++)).Append("\x1b[K").Append(line);
-
-            int contentTop = row;
-            int footerRow = _frameHeight;
-            int contentHeight = Math.Max(1, footerRow - contentTop);
-            var leftLines = BuildLeftLines(leftWidth, contentHeight);
-            var rightLines = twoColumn ? BuildRightLines(rightWidth) : new List<string>();
+            int leftWidth = LogWidth;
+            string elapsed = FormatElapsed(_sessionElapsed ?? DateTime.UtcNow - _sessionStartUtc);
+            var rows = new string[_frameHeight];
+            int contentTop = 0;
+            string duration = $"{Slate}已运行 {Plain}{elapsed}{Reset} ";
+            string stageTime = $"{Slate}本阶段 {Plain}{StageElapsedText()}{Reset} ";
+            if (_frameWidth >= BannerWidth)
+            {
+                foreach (string line in Banner(_frameWidth, framed: _frameHeight >= 28))
+                    rows[contentTop++] = line;
+                stageTime = duration + "  " + stageTime;
+            }
+            else
+                rows[contentTop++] = Header(_frameWidth, "模型训练", duration);
+            rows[contentTop++] = Pair(_frameWidth, StageStatusLine(), stageTime);
+            int contentHeight = _frameHeight - contentTop - (twoColumn ? 0 : 1);
+            var leftLines = BuildLeftLines(leftWidth, contentHeight, twoColumn);
+            var rightLines = twoColumn ? BuildRightLines(RightPaneWidth) : null;
             for (int i = 0; i < contentHeight; i++)
             {
-                string left = i < leftLines.Count ? leftLines[i] : string.Empty;
-                string line = PadAnsi(left, leftWidth);
-                if (twoColumn)
-                {
-                    string right = i < rightLines.Count ? rightLines[i] : string.Empty;
-                    line += new string(' ', RightPaneGap) + PadAnsi(right, rightWidth);
-                }
-                frame.Append(Pos(contentTop + i)).Append("\x1b[K").Append(line);
+                string line = i < leftLines.Count ? leftLines[i] : string.Empty;
+                if (rightLines != null && i < rightLines.Count)
+                    line = PadAnsi(line, leftWidth) + new string(' ', RightPaneGap) + rightLines[i];
+                rows[i + contentTop] = line;
             }
-            frame.Append(Pos(footerRow)).Append($"\x1b[K{Dim}{new string('─', Math.Max(2, totalWidth))}{Reset}");
-            frame.Append("\x1b[0m\x1b[0J");
+            if (!twoColumn)
+                rows[^1] = CompactUsageLine();
+
+            // 只有发生变化的行才需要刷新；缩放和收尾时始终输出完整的一帧。
+            var frame = new StringBuilder();
+            for (int i = 0; i < rows.Length; i++)
+            {
+                if (!finalFrame && _lastFrame != null && rows[i] == _lastFrame[i])
+                    continue;
+                if (frame.Length == 0)
+                    frame.Append("\x1b[?25l\x1b[H");
+                frame.Append(Pos(i + 1)).Append("\x1b[K").Append(PadAnsi(rows[i], _frameWidth));
+            }
+            if (frame.Length == 0)
+                return;
+            frame.Append(Reset);
+            if (finalFrame)
+                frame.Append("\x1b[0J");
             OriginalOut.Write(frame.ToString());
             OriginalOut.Flush();
+            _lastFrame = rows;
         }
         catch
         {
@@ -620,23 +657,7 @@ internal static class TrainingUi
     }
 
     private static bool _renderScheduled;
-    private static string[]? _banner;
-
-    private static string[] BuildBanner()
-    {
-        string border = "================================================================";
-        return new[]
-        {
-            GradientLine(border, 0),
-            GradientLine(@" __  __   _                      __  __           _      _ ", 1),
-            GradientLine(@" \ \/ /__| | _____      _____   |  \/  | ___   __| | ___| |", 2),
-            GradientLine(@"  \  // _` |/ _ \ \ /\ / / __|  | |\/| |/ _ \ / _` |/ _ \ |", 3),
-            GradientLine(@"  /  \ (_| | (_) \ V  V /\__ \  | |  | | (_) | (_| |  __/ |", 4),
-            GradientLine(@" /_/\_\__,_|\___/ \_/\_/ |___/  |_|  |_|\___/ \__,_|\___|_|", 5),
-            $"{Dim}                                                  —— By Shiyi{Reset}",
-            GradientLine(border, 6)
-        };
-    }
+    private static string[]? _lastFrame;
 
     /// <summary>每帧重新读取终端尺寸：变化时更新缓存并清屏重绘；缩到 40x24 以下时退化为流式输出。</summary>
     private static bool RefreshFrameSize()
@@ -649,6 +670,7 @@ internal static class TrainingUi
                 return true;
             _frameWidth = width;
             _frameHeight = height;
+            _lastFrame = null;
             if (width < 40 || height < 24)
             {
                 // 固定布局放不下：清掉旧帧、恢复光标后退化为流式输出。
@@ -668,27 +690,23 @@ internal static class TrainingUi
         }
     }
 
-    private static List<string> BuildLeftLines(int width, int height)
+    private static List<string> BuildLeftLines(int width, int height, bool twoColumn)
     {
-        var lines = new List<string>(height);
-        lines.Add(StageStatusLine());
+        var lines = new List<string>(height) { $" {Accent}› {Bold}{Plain}{_currentStage}{Reset}" };
 
         if (!_loadingCompleted)
         {
-            // 进度条保持原来的最大长度（64 列），不随宽屏拉伸。
-            int barLineWidth = Math.Min(width, RuleWidth);
-            lines.Add(ProgressLine("黑样本", _loadBlackDone, _loadBlackTotal, barLineWidth, Accent));
-            lines.Add(ProgressLine("白样本", _loadWhiteDone, _loadWhiteTotal, barLineWidth, Green));
+            lines.Add(ProgressLine("黑样本", _loadBlackDone, _loadBlackTotal, width, Accent));
+            lines.Add(ProgressLine("白样本", _loadWhiteDone, _loadWhiteTotal, width, Green));
+        }
+        else if (!twoColumn)
+        {
+            lines.Add($" {Slate}黑样本 {Accent}{_infoBlackCount:N0}  {Slate}白样本 {Green}{_infoWhiteCount:N0}{Reset}");
         }
 
-        const string logTitle = " 训练输出 ";
-        int logPad = Math.Max(2, width - VisibleLength(logTitle) - 2);
-        lines.Add($"{Slate}──{logTitle}{new string('─', logPad)}{Reset}");
-
-        int footerRows = string.IsNullOrEmpty(_progressText) ? 1 : 2;
-        int capacity = Math.Max(1, height - lines.Count - footerRows);
-        int start = Math.Max(0, LogLines.Count - capacity);
-        for (int i = start; i < LogLines.Count && lines.Count < height - footerRows; i++)
+        lines.Add(Section(width, "训练输出"));
+        int capacity = height - lines.Count - (string.IsNullOrEmpty(_progressText) ? 0 : 1);
+        for (int i = Math.Max(0, LogLines.Count - capacity); i < LogLines.Count; i++)
             lines.Add(TruncateLogLine(LogLines[i], width));
 
         if (!string.IsNullOrEmpty(_progressText))
@@ -700,38 +718,38 @@ internal static class TrainingUi
         return lines;
     }
 
+    private static double? MemoryPercent => _memoryTotalBytes > 0 ? _memoryUsedBytes * 100.0 / _memoryTotalBytes : null;
+    private static string ProcessMemory => _processMemoryBytes > 0 ? $"{_processMemoryBytes / 1048576.0:F0} MB" : "--";
+    private static string Percent(double? value) => value.HasValue ? $"{value:F0}%" : UsageAvailable ? "--" : "N/A";
+
+    private static string CompactUsageLine() =>
+        $" {Slate}CPU {Plain}{Percent(_cpuPercent)}   {Slate}内存 {Plain}{Percent(MemoryPercent)}   {Slate}进程 {Plain}{ProcessMemory}{Reset}";
+
     private static List<string> BuildRightLines(int width)
     {
-        var lines = new List<string>();
-
-        string infoTitle = _loadingCompleted ? " 基础训练信息 " : " 开始训练会话 ";
-        lines.Add(BoxTop(width, Violet, infoTitle));
-        lines.Add(BoxLine(width, Violet, "模型", _headerModels));
-        lines.Add(BoxLine(width, Violet, "黑样本", _loadingCompleted ? $"{_infoBlackCount} 个文件" : "加载中…"));
-        lines.Add(BoxLine(width, Violet, "白样本", _loadingCompleted ? $"{_infoWhiteCount} 个文件" : "加载中…"));
-        lines.Add(BoxLine(width, Violet, "开始时间", _headerStarted));
-        lines.Add(BoxBottom(width, Violet));
-        lines.Add(string.Empty);
-
-        lines.Add(BoxTop(width, Accent, " 系统占用 "));
-        string cpuText = !UsageAvailable
-            ? "不可用"
-            : _cpuPercent is { } cpu ? $"{cpu:F1}%" : "采样中…";
-        lines.Add(BoxLine(width, Accent, "CPU", cpuText));
-        string memoryText = !UsageAvailable
-            ? "不可用"
-            : _memoryTotalBytes > 0
-                ? $"{_memoryUsedBytes / 1073741824.0:F1}/{_memoryTotalBytes / 1073741824.0:F1}GB {_memoryUsedBytes * 100.0 / _memoryTotalBytes:F0}%"
-                : "采样中…";
-        lines.Add(BoxLine(width, Accent, "内存", memoryText));
-        string processText = _processMemoryBytes > 0
-            ? $"{_processMemoryBytes / 1048576.0:F0} MB"
-            : "采样中…";
-        lines.Add(BoxLine(width, Accent, "本进程", processText));
-        lines.Add(BoxLine(width, Accent, "已运行", FormatElapsed(DateTime.UtcNow - _sessionStartUtc)));
-        lines.Add(BoxLine(width, Accent, "本阶段", StageElapsedText()));
-        lines.Add(BoxBottom(width, Accent));
-        return lines;
+        string Stat(string label, string value) => Pair(width, $" {Slate}{label}{Reset}", $"{Plain}{value}{Reset} ");
+        string Meter(double? percent) => " " + BuildBar((percent ?? 0) / 100, width - 2, percent >= 90 ? Amber : Green);
+        int black = _loadingCompleted ? _infoBlackCount : _loadBlackDone;
+        int white = _loadingCompleted ? _infoWhiteCount : _loadWhiteDone;
+        string memory = _memoryTotalBytes > 0
+            ? $"{_memoryUsedBytes / 1073741824.0:F1}/{_memoryTotalBytes / 1073741824.0:F1} GB  {Percent(MemoryPercent)}"
+            : Percent(null);
+        return
+        [
+            Section(width, "训练会话"),
+            Stat("开始时间", _headerStarted),
+            Stat(_loadingCompleted ? "样本总数" : "已载入", $"{black + white:N0}"),
+            Stat("黑样本", $"{Accent}{black:N0}"),
+            Stat("白样本", $"{Green}{white:N0}"),
+            "",
+            Section(width, "系统占用"),
+            Stat("CPU", Percent(_cpuPercent)),
+            Meter(_cpuPercent),
+            "",
+            Stat("内存", memory),
+            Meter(MemoryPercent),
+            Stat("本进程", ProcessMemory)
+        ];
     }
 
     /// <summary>当前阶段已运行时间；阶段结束后显示该阶段的最终耗时，开始前显示占位符。</summary>
@@ -753,46 +771,17 @@ internal static class TrainingUi
     {
         ratio = Math.Clamp(ratio, 0.0, 1.0);
         int filled = (int)Math.Round(ratio * width);
-        return $"{color}{new string('█', filled)}{Reset}{Slate}{new string('░', Math.Max(0, width - filled))}{Reset}";
+        return $"{color}{new string('━', filled)}{Rule}{new string('─', width - filled)}{Reset}";
     }
 
     private static string ProgressLine(string label, int done, int total, int width, string color)
     {
         double ratio = total > 0 ? (double)done / total : 0;
-        string percent = $"{ratio * 100:F0}".PadLeft(3);
-        string counts = $"{done}/{total} {percent}%";
-        int barWidth = Math.Max(4, width - VisibleLength(label) - counts.Length - 7);
+        string counts = total < 0 ? "等待扫描" : total == 0 ? "无文件" : $"{done}/{total}  {ratio * 100,3:F0}%";
+        int fieldWidth = Math.Max(19, VisibleLength(counts));
+        int barWidth = Math.Clamp(width - VisibleLength(label) - fieldWidth - 4, 1, RuleWidth);
         string bar = BuildBar(ratio, barWidth, color);
-        string line = $" {Soft}{label}{Reset} [{bar}] {Plain}{counts}{Reset}";
-        return ratio >= 1.0 ? $"{color}{line}{Reset}" : line;
-    }
-
-    private static string BoxTop(int width, string color, string title)
-    {
-        int inner = Math.Max(4, width - 2);
-        int titleWidth = VisibleLength(title);
-        int pad = Math.Max(1, inner - titleWidth - 1);
-        return $"{color}{Bold}╭─{title}{new string('─', pad)}╮{Reset}";
-    }
-
-    private static string BoxBottom(int width, string color)
-    {
-        int inner = Math.Max(4, width - 2);
-        return $"{color}╰{new string('─', inner)}╯{Reset}";
-    }
-
-    private static string BoxLine(int width, string color, string label, string value)
-    {
-        int inner = Math.Max(4, width - 2);
-        int labelWidth = VisibleLength(label);
-        int labelColumn = Math.Max(labelWidth + 1, 8);
-        string gap = new string(' ', labelColumn - labelWidth);
-        int prefixWidth = 1 + labelColumn;
-        int bodyBudget = Math.Max(2, inner - prefixWidth);
-        string clipped = TruncateAnsi(value, bodyBudget);
-        int used = VisibleLength(clipped);
-        string tail = new string(' ', Math.Max(0, inner - prefixWidth - used));
-        return $"{color}│{Reset} {color}{label}{Reset}{gap}{Plain}{clipped}{Reset}{tail}{color}│{Reset}";
+        return $" {Soft}{label}  {bar} {new string(' ', fieldWidth - VisibleLength(counts))}{Plain}{counts}{Reset}";
     }
 
     internal static string PadAnsi(string text, int width)
@@ -817,8 +806,7 @@ internal static class TrainingUi
                 _ => $"{Slate}○ {name}{Reset}"
             });
         }
-        string chipText = string.Join(" ", chips);
-        return $" {Accent}{Bold}阶段{Reset} {chipText}  {Soft}当前：{Plain}{_currentStage}{Reset}";
+        return " " + string.Join($"  {Slate}›{Reset}  ", chips);
     }
 
     internal static int VisibleLength(string text)
@@ -925,9 +913,7 @@ internal static class TrainingUi
         int fileNameWidth = VisibleLength(fileName);
         int prefixWidth = VisibleLength(plain[..pathStart]);
         bool keepHead = fileNameWidth + prefixWidth + 2 <= maxWidth;
-        int tailBudget = keepHead
-            ? Math.Max(fileNameWidth, maxWidth - prefixWidth - 2)
-            : Math.Max(fileNameWidth, maxWidth - 1);
+        int tailBudget = keepHead ? maxWidth - prefixWidth - 2 : maxWidth - 1;
 
         int tailStart = plain.Length;
         int tailWidth = 0;
