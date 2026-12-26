@@ -5,23 +5,15 @@ namespace Xdows_Model_Caller;
 
 internal static class Program
 {
-    private enum CallerMode
-    {
-        Standard,
-        Flash,
-        Pro,
-        Adaptive
-    }
-
     private sealed record CallerOptions(
-        CallerMode Mode,
+        ModelMode Mode,
         string? ModelPath,
         bool UseFixedThreshold,
         bool EngineProtocol);
 
     private interface IScanEngine : IDisposable
     {
-        CallerMode Mode { get; }
+        ModelMode Mode { get; }
 
         void Initialize();
 
@@ -59,6 +51,7 @@ internal static class Program
 
         if (!TryParseOptions(args, out CallerOptions options, out string? error))
         {
+            Environment.ExitCode = 1;
             Console.WriteLine($"参数错误：{error}");
             Console.WriteLine();
             PrintUsage();
@@ -202,15 +195,14 @@ internal static class Program
         }
     }
 
-private static void PrintActiveThreshold(CallerMode mode)
+    private static void PrintActiveThreshold(ModelMode mode)
     {
-        if (mode == CallerMode.Adaptive)
+        if (mode == ModelMode.Adaptive)
         {
             Console.WriteLine(
-                $"固定判毒阈值：Standard {ModelInvoker.GetThreshold(ModelMode.Standard):F2}% / " +
-                $"Flash {ModelInvoker.GetThreshold(ModelMode.Flash):F2}% / " +
+                $"固定判毒阈值：Flash {ModelInvoker.GetThreshold(ModelMode.Flash):F2}% / " +
                 $"Pro {ModelInvoker.GetThreshold(ModelMode.Pro):F2}%");
-            foreach (ModelMode m in new[] { ModelMode.Standard, ModelMode.Flash, ModelMode.Pro })
+            foreach (ModelMode m in new[] { ModelMode.Flash, ModelMode.Pro })
             {
                 Console.WriteLine(
                     $"推荐判毒阈值（{m}）：{ModelInvoker.GetRecommendedThreshold(m):F2}%");
@@ -218,27 +210,18 @@ private static void PrintActiveThreshold(CallerMode mode)
             return;
         }
 
-        ModelMode modelMode = mode switch
-        {
-            CallerMode.Flash => ModelMode.Flash,
-            CallerMode.Pro => ModelMode.Pro,
-            CallerMode.Adaptive => ModelMode.Adaptive,
-            _ => ModelMode.Standard
-        };
-
         Console.WriteLine(
-            $"固定判毒阈值：{ModelInvoker.GetThreshold(modelMode):F2}%");
+            $"固定判毒阈值：{ModelInvoker.GetThreshold(mode):F2}%");
         Console.WriteLine(
-            $"推荐判毒阈值：{ModelInvoker.GetRecommendedThreshold(modelMode):F2}%");
+            $"推荐判毒阈值：{ModelInvoker.GetRecommendedThreshold(mode):F2}%");
     }
 
     private static IScanEngine CreateEngine(CallerOptions options) =>
         options.Mode switch
         {
-            CallerMode.Standard => new SingleModelScanEngine(CallerMode.Standard, ModelInvoker.Initialize, options.ModelPath),
-            CallerMode.Flash => new SingleModelScanEngine(CallerMode.Flash, ModelInvoker.InitializeFlash, options.ModelPath),
-            CallerMode.Pro => new SingleModelScanEngine(CallerMode.Pro, ModelInvoker.InitializePro, options.ModelPath),
-            CallerMode.Adaptive => new AdaptiveScanEngine(options.ModelPath),
+            ModelMode.Flash => new SingleModelScanEngine(ModelMode.Flash, ModelInvoker.InitializeFlash, options.ModelPath),
+            ModelMode.Pro => new SingleModelScanEngine(ModelMode.Pro, ModelInvoker.InitializePro, options.ModelPath),
+            ModelMode.Adaptive => new AdaptiveScanEngine(options.ModelPath),
             _ => throw new ArgumentOutOfRangeException(nameof(options.Mode), options.Mode, "不支持的模型模式。")
         };
 
@@ -248,14 +231,14 @@ private static void PrintActiveThreshold(CallerMode mode)
         private readonly string? _modelPath;
         private bool _initialized;
 
-        public SingleModelScanEngine(CallerMode mode, Action<string?> initialize, string? modelPath)
+        public SingleModelScanEngine(ModelMode mode, Action<string?> initialize, string? modelPath)
         {
             Mode = mode;
             _initialize = initialize;
             _modelPath = modelPath;
         }
 
-        public CallerMode Mode { get; }
+        public ModelMode Mode { get; }
 
         public void Initialize()
         {
@@ -292,7 +275,7 @@ private static void PrintActiveThreshold(CallerMode mode)
             _modelDirectory = ResolveModelDirectory(modelPath);
         }
 
-        public CallerMode Mode => CallerMode.Adaptive;
+        public ModelMode Mode => ModelMode.Adaptive;
 
         public void Initialize()
         {
@@ -322,7 +305,7 @@ private static void PrintActiveThreshold(CallerMode mode)
         out CallerOptions options,
         out string? error)
     {
-        CallerMode mode = CallerMode.Flash;
+        ModelMode mode = ModelMode.Flash;
         bool modeSpecified = false;
         string? modelPath = null;
         bool useFixedThreshold = false;
@@ -331,12 +314,12 @@ private static void PrintActiveThreshold(CallerMode mode)
         for (int index = 0; index < args.Length; index++)
         {
             string argument = args[index];
-            if (TryParseMode(argument, out CallerMode parsedMode))
+            if (TryParseMode(argument, out ModelMode parsedMode))
             {
                 if (modeSpecified)
                 {
                     options = null!;
-                    error = "-s、-f、-p 和 -a 只能指定一个。";
+                    error = "-f、-p 和 -a 只能指定一个。";
                     return false;
                 }
 
@@ -376,22 +359,21 @@ private static void PrintActiveThreshold(CallerMode mode)
         }
 
         if (engineProtocol && !modeSpecified)
-            mode = CallerMode.Flash;
+            mode = ModelMode.Flash;
 
         options = new CallerOptions(mode, modelPath, useFixedThreshold, engineProtocol);
         error = null;
         return true;
     }
 
-    private static bool TryParseMode(string argument, out CallerMode mode)
+    private static bool TryParseMode(string argument, out ModelMode mode)
     {
         mode = argument.ToLowerInvariant() switch
         {
-            "-s" => CallerMode.Standard,
-            "-f" => CallerMode.Flash,
-            "-p" => CallerMode.Pro,
-            "-a" => CallerMode.Adaptive,
-            _ => (CallerMode)(-1)
+            "-f" => ModelMode.Flash,
+            "-p" => ModelMode.Pro,
+            "-a" => ModelMode.Adaptive,
+            _ => (ModelMode)(-1)
         };
         return Enum.IsDefined(mode);
     }
@@ -428,16 +410,15 @@ private static void PrintActiveThreshold(CallerMode mode)
         Console.WriteLine("帮助菜单");
         Console.WriteLine();
         Console.WriteLine("用法：");
-        Console.WriteLine("  Xdows-Model-Caller.exe [-f|-a|-s|-p] [--model <模型路径>] [--engine]");
+        Console.WriteLine("  Xdows-Model-Caller.exe [-f|-p|-a] [--model <模型路径>] [--engine]");
         Console.WriteLine();
         Console.WriteLine("推荐模式：");
         Console.WriteLine("  -f                  Flash：轻量快速，偏低误报；不带参数与 BrewTotal 引擎模式默认使用此模型");
         Console.WriteLine("  -a                  Adaptive：分阶段查杀，检出与误报平衡");
         Console.WriteLine();
-        Console.WriteLine("底层直测模式（保留用于兼容、调试和模型对比）：");
-        Console.WriteLine("  -s                  仅运行 Standard 模型");
+        Console.WriteLine("直接评测模式：");
         Console.WriteLine("  -p                  仅运行 Pro 模型；Adaptive 的末级模型");
-        Console.WriteLine("  Adaptive 会按需串联 Flash、Pro，不是第四个独立模型。");
+        Console.WriteLine("  Adaptive 先运行 Flash，必要时升级到 Pro。");
         Console.WriteLine();
         Console.WriteLine("其他选项：");
         Console.WriteLine("  --model <路径>      指定模型文件；Adaptive 模式可指定模型目录");

@@ -63,7 +63,7 @@ internal static class TrainingUiFixedLayoutSelfCheck
         var config = new TrainingConfig();
         var outcomes = new List<TrainingModelOutcome>();
         TrainingUi.BeginSession();
-        TrainingUi.SessionHeader(new[] { "Standard", "Flash", "Pro" }, config);
+        TrainingUi.SessionHeader(new[] { "Flash", "Pro" }, config);
         if (raiseCtrlC)
         {
             Console.WriteLine("Ctrl+C 之前的日志行"); // 中断前已产生的日志必须被归档
@@ -78,22 +78,19 @@ internal static class TrainingUiFixedLayoutSelfCheck
         for (int done = 0; done <= 100; done += 25)
             TrainingUi.LoadingProgress(true, done, 100);
         TrainingUi.LoadingCompleted(12, 34);
-        TrainingUi.Stage("Standard", "训练 Standard 模型", 1, 3);
+        TrainingUi.Stage("Flash", "训练 Flash 模型", 1, 2);
         Console.WriteLine("来自训练器的普通日志行");
         Console.Write("\r提取进度 50%");
         Console.Write("\r提取进度 100%");
         Console.WriteLine();
-        TrainingUi.Success($"ML.NET 模型已保存至: {config.ModelPath}");
-        TrainingUi.StageEnd("Standard", true, TimeSpan.FromSeconds(3));
-        outcomes.Add(new TrainingModelOutcome("Standard", true, TimeSpan.FromSeconds(3), config.ModelPath, config.OnnxPath));
-        TrainingUi.Stage("Flash", "训练 Flash 模型", 2, 3);
         TrainingUi.Error("Flash 模型训练失败，跳过预测测试。");
         TrainingUi.StageEnd("Flash", false, TimeSpan.FromSeconds(2), "示例：没有有效的训练数据");
         outcomes.Add(new TrainingModelOutcome("Flash", false, TimeSpan.FromSeconds(2), config.FlashModelPath, config.FlashOnnxPath));
-        TrainingUi.Stage("Pro", "训练 Pro 混合特征模型", 3, 3);
+        TrainingUi.Stage("Pro", "训练 Pro 混合特征模型", 2, 2);
+        TrainingUi.Success($"ML.NET 模型已保存至: {config.ProModelPath}");
         TrainingUi.StageEnd("Pro", true, TimeSpan.FromSeconds(4));
         outcomes.Add(new TrainingModelOutcome("Pro", true, TimeSpan.FromSeconds(4), config.ProModelPath, config.ProOnnxPath));
-        TrainingUi.Summary(outcomes, TimeSpan.FromSeconds(9), 100);
+        TrainingUi.Summary(outcomes, TimeSpan.FromSeconds(6), 100);
         TrainingUi.WaitForKey("训练结束，按任意键退出...");
         Thread.Sleep(700); // 让系统占用采样至少重绘一次，确认定时器与日志渲染能共存
         TrainingUi.EndSession();
@@ -128,7 +125,7 @@ internal static class TrainingUiFixedLayoutSelfCheck
         string plain = TrainingUi.StripAnsi(finalFrame.Replace("\x1b[K", "").Replace(FrameEnd, ""));
         foreach (string expected in new[]
                  {
-                     "训练摘要", "✓ Standard", "✗ Flash", "✓ Pro", "本阶段", "00:04",
+                     "训练摘要", "✗ Flash", "✓ Pro", "本阶段", "00:04",
                      "来自训练器的普通日志行", "示例：没有有效的训练数据", "训练结束，按任意键退出...",
                      "训练日志已保存至: …\\training-logs\\training-", "training-202"
                  })

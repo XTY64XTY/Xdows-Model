@@ -20,10 +20,12 @@
 #include <fstream>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <unordered_set>
 #include <utility>
 #include <vector>
@@ -31,7 +33,8 @@
 namespace
 {
     constexpr int kStandardFeatureCount = 299;
-    constexpr int kFlashFeatureCount = 66;
+    constexpr int kFlashPeCount = 62;
+    constexpr int kFlashFeatureCount = 66 + kFlashPeCount;
     constexpr int kProRawStatFeaturesPerSection = 40;
     constexpr int kProRawStatSectionCount = 3;
     constexpr int kProRawStatFeatureCount = kProRawStatFeaturesPerSection * kProRawStatSectionCount;
@@ -57,11 +60,11 @@ namespace
     // 混合向量维度与各分支偏移是固定契约，不再兼容旧四分支布局。
     constexpr int kProBranchCount = 5;
     constexpr int kProStandardOffset = 0;
-    constexpr int kProFlashOffset = 299;
-    constexpr int kProRawStatOffset = 365;
-    constexpr int kProStructuralOffset = 485;
-    constexpr int kProImportBehaviorOffset = 517;
-    constexpr int kProHybridFeatureCount = 5141;
+    constexpr int kProFlashOffset = kProStandardOffset + kStandardFeatureCount;
+    constexpr int kProRawStatOffset = kProFlashOffset + kFlashFeatureCount;
+    constexpr int kProStructuralOffset = kProRawStatOffset + kProRawStatFeatureCount;
+    constexpr int kProImportBehaviorOffset = kProStructuralOffset + kProStructuralFeatureCount;
+    constexpr int kProHybridFeatureCount = kProImportBehaviorOffset + kProImportBehaviorFeatureCount;
 
     // Pro 的 FeatureCount 语义是"融合模型输入维度 = 分支数"，而不是混合特征维度。
     constexpr bool IsProFusionBranchCount(int featureCount)
@@ -113,32 +116,36 @@ struct PeLayout
                                     const std::array<std::pair<int, int>, kProBranchCount>& branchLayout);
     int ProManifestBranchIndex(const std::string& name);
 
-    // 阈值表（对齐 Managed 的固定阈值 + 推荐阈值双轨）：
-    //   Fixed   来自 TrainingConfig（判毒下限），默认 Standard 92 / Flash 96 / Pro 94；
-    //   Recommended 来自模型旁 *.threshold.json（Suspicious 区间下限），清单缺失时等于 Fixed。
-    // 每次 Initialize 由进程级配置拷贝一份进会话，互不影响。
-    struct ThresholdTable
-    {
-        float Fixed[3] = { 92.0f, 96.0f, 94.0f };
-        float Recommended[3] = { 92.0f, 96.0f, 94.0f };
-        bool AutoSelection = true;
-    };
-
-    // 进程级阈值配置，仅影响之后新建的会话。默认值与 TrainingConfig 一致。
-    float g_fixedThresholds[3] = { 92.0f, 96.0f, 94.0f };
+    // 按模式索引只保存 Flash 和 Pro 两个独立模型；Adaptive 取实际作出判定的子会话。
+    using ModelThresholds = std::array<float, 2>;
+    ModelThresholds g_fixedThresholds{ 96.0f, 94.0f };
     bool g_autoThresholdSelection = true;
 
-    int ClampModeIndex(int mode)
+    struct ThresholdTable
     {
-        if (mode < 0 || mode > 2)
-            return 0;
-        return mode;
+        ModelThresholds Fixed = g_fixedThresholds;
+        ModelThresholds Recommended = Fixed;
+        bool AutoSelection = g_autoThresholdSelection;
+    };
+
+    int ThresholdIndex(int mode)
+    {
+        switch (mode)
+        {
+        case XdowsModelNativeModeFlash:
+            return XdowsModelNativeModeFlash;
+        case XdowsModelNativeModePro:
+        case XdowsModelNativeModeAdaptive:
+            return XdowsModelNativeModePro;
+        default:
+            throw std::invalid_argument("invalid-model-mode");
+        }
     }
 
     struct NativeSession
     {
-        int Mode = XdowsModelNativeModeStandard;
-        int FeatureCount = kStandardFeatureCount;
+        int Mode;
+        int FeatureCount;
         std::filesystem::path ModelPath;
         ThresholdTable Thresholds;
         Ort::Env Env;
@@ -162,7 +169,7 @@ struct PeLayout
               ModelPath(modelPath),
               Env(ORT_LOGGING_LEVEL_WARNING, "XdowsModelNative")
         {
-Options.SetIntraOpNumThreads(1);
+            Options.SetIntraOpNumThreads(1);
             Options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
             if (Mode == XdowsModelNativeModeAdaptive)
@@ -178,19 +185,14 @@ Options.SetIntraOpNumThreads(1);
                     XdowsModelNativeModePro,
                     kProBranchCount,
                     directory / L"Xdows-Model-Pro.onnx");
-                Thresholds.Fixed[0] = g_fixedThresholds[0];
-                Thresholds.Fixed[1] = g_fixedThresholds[1];
-                Thresholds.Fixed[2] = g_fixedThresholds[2];
-                Thresholds.Recommended[0] = g_fixedThresholds[0];
-                Thresholds.Recommended[1] = g_fixedThresholds[1];
-                Thresholds.Recommended[2] = g_fixedThresholds[2];
-                Thresholds.AutoSelection = g_autoThresholdSelection;
                 return;
             }
 
             Session = std::make_unique<Ort::Session>(Env, ModelPath.c_str(), Options);
 
             FeatureCount = ReadFeatureCount(*Session, FeatureCount);
+            if (Mode == XdowsModelNativeModeFlash && FeatureCount != kFlashFeatureCount)
+                throw std::runtime_error("flash-input-count-unexpected");
 
             // Pro 的 FeatureCount 是融合模型输入维度，也就是分支数：
             // Pro 融合模型必须固定为五路输入；不兼容旧四分支模型。
@@ -233,17 +235,9 @@ Options.SetIntraOpNumThreads(1);
 
             // 阈值：固定阈值来自进程级配置，推荐阈值来自模型旁 *.threshold.json 清单，
             // 缺失/无效时回退固定阈值（此时 Suspicious 区间为空，退化为二档判定）。
-            Thresholds.Fixed[0] = g_fixedThresholds[0];
-            Thresholds.Fixed[1] = g_fixedThresholds[1];
-            Thresholds.Fixed[2] = g_fixedThresholds[2];
-            Thresholds.Recommended[0] = g_fixedThresholds[0];
-            Thresholds.Recommended[1] = g_fixedThresholds[1];
-            Thresholds.Recommended[2] = g_fixedThresholds[2];
-            Thresholds.AutoSelection = g_autoThresholdSelection;
-
             if (Thresholds.AutoSelection)
             {
-                int index = ClampModeIndex(Mode);
+                int index = ThresholdIndex(Mode);
                 float recommended = 0.0f;
                 if (TryLoadRecommendedThreshold(ModelPath, Mode, recommended))
                     Thresholds.Recommended[index] = recommended;
@@ -850,7 +844,7 @@ Options.SetIntraOpNumThreads(1);
         extendedAsciiRatio = static_cast<double>(extendedAscii) / total;
     }
 
-    void ParsePeHeader(const std::vector<std::uint8_t>& bytes, float* values)
+    void ParsePeHeader(const std::vector<std::uint8_t>& bytes, float* values, size_t limit = SIZE_MAX)
     {
         values[0] = 0;
         values[1] = 0;
@@ -858,22 +852,23 @@ Options.SetIntraOpNumThreads(1);
         values[3] = 0;
         values[4] = 0;
 
-        if (bytes.size() < 64)
+        const size_t length = std::min(bytes.size(), limit);
+        if (length < 64)
             return;
 
         std::int32_t peOffset = ReadInt32(bytes, 60);
-        if (peOffset < 0 || static_cast<size_t>(peOffset) + 24 > bytes.size())
+        if (peOffset < 0 || static_cast<size_t>(peOffset) + 24 > length)
             return;
 
         if (bytes[peOffset] != 'P' || bytes[peOffset + 1] != 'E')
             return;
 
-        values[0] = static_cast<float>(ReadUInt16(bytes, peOffset + 6));
+        values[0] = static_cast<float>(static_cast<std::int16_t>(ReadUInt16(bytes, peOffset + 6)));
         values[1] = static_cast<float>(ReadUInt32(bytes, peOffset + 8));
         values[2] = static_cast<float>(ReadUInt16(bytes, peOffset + 22));
 
         size_t optionalHeaderOffset = static_cast<size_t>(peOffset) + 24;
-        if (optionalHeaderOffset + 2 > bytes.size())
+        if (optionalHeaderOffset + 2 > length)
             return;
 
         std::uint16_t magic = ReadUInt16(bytes, optionalHeaderOffset);
@@ -881,7 +876,7 @@ Options.SetIntraOpNumThreads(1);
 
         bool pe32 = magic == 0x10b;
         size_t sizeOfHeadersOffset = optionalHeaderOffset + (pe32 ? 60 : 84);
-        if (sizeOfHeadersOffset + 4 <= bytes.size())
+        if (sizeOfHeadersOffset + 4 <= length)
             values[3] = static_cast<float>(ReadUInt32(bytes, sizeOfHeadersOffset));
     }
 
@@ -1034,6 +1029,153 @@ Options.SetIntraOpNumThreads(1);
         AppendStandardFeaturesFromUnified(bytes, unified, features);
     }
 
+    // 对齐 FlashPeFeatures.cs。即使调用方持有全文件，解析也只限于头部窗口。
+    void ReadFlashDebug(const std::vector<std::uint8_t>& bytes, size_t limit,
+                        size_t offset, size_t length, float* f)
+    {
+        if (offset >= limit) return;
+        const size_t count = std::min({ size_t{32}, (limit - offset) / 28, length / 28 });
+        f[47] = static_cast<float>(count);
+        unsigned types = 0;
+        const std::string_view head(reinterpret_cast<const char*>(bytes.data()), limit);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const size_t d = offset + 28 * i;
+            const auto type = ReadUInt32(bytes, d + 12);
+            const size_t size = ReadUInt32(bytes, d + 16);
+            const size_t raw = ReadUInt32(bytes, d + 24);
+            if (type < 24) types |= 1u << type;
+            if (type == 16) f[49] = 1;
+            if (type != 2 || size < 25 || raw > limit - 25 || head.substr(raw, 4) != "RSDS") continue;
+            auto path = head.substr(raw + 24, std::min(size - 24, size_t{1024}));
+            path = path.substr(0, path.find('\0'));
+            f[50] = 1;
+            f[51] = static_cast<float>(path.size());
+            f[52] = path.find("\\Users\\") != std::string_view::npos ? 1.0f : 0.0f;
+        }
+        f[48] = static_cast<float>(types);
+    }
+
+    void ReadFlashResources(const std::vector<std::uint8_t>& bytes, size_t limit,
+                            size_t offset, size_t length, float* f)
+    {
+        if (offset > limit - 16 || length < 16) return;
+        length = std::min(length, limit - offset);
+        const size_t entries = ReadUInt16(bytes, offset + 12) + ReadUInt16(bytes, offset + 14);
+        const size_t count = std::min({ size_t{128}, entries, (length - 16) / 8 });
+        f[53] = static_cast<float>(count);
+        for (size_t i = 0; i < count; ++i)
+        {
+            const auto type = ReadUInt32(bytes, offset + 16 + 8 * i);
+            if (type == 24) f[54] = 1;
+            if (type == 16) f[55] = 1;
+        }
+        if (!f[55]) return;
+        const std::string_view data(reinterpret_cast<const char*>(bytes.data() + offset),
+                                    std::min(length, size_t{128 * 1024}));
+        for (std::u16string_view key : { u"CompanyName", u"ProductName", u"FileDescription", u"LegalCopyright", u"OriginalFilename" })
+        {
+            const std::string_view utf16(reinterpret_cast<const char*>(key.data()), key.size() * sizeof(char16_t));
+            if (data.find(utf16) != std::string_view::npos) ++f[56];
+        }
+    }
+
+    void AppendFlashPeFeatures(const std::vector<std::uint8_t>& bytes, size_t totalSize, std::vector<float>& features)
+    {
+        const size_t start = features.size();
+        features.resize(start + kFlashPeCount, 0.0f);
+        float* f = features.data() + start;
+        const size_t limit = std::min(bytes.size(), kFlashRegionSize);
+        if (limit < 64 || totalSize == 0) return;
+        const size_t pe = ReadUInt32(bytes, 60);
+        if (pe > limit - 24 || ReadUInt32(bytes, pe) != 0x4550) return;
+        const size_t opt = pe + 24, optSize = ReadUInt16(bytes, pe + 20);
+        if (optSize < 96 || optSize > limit - opt) return;
+        const auto u16 = [&](size_t p) { return ReadUInt16(bytes, opt + p); };
+        const auto u32 = [&](size_t p) { return ReadUInt32(bytes, opt + p); };
+        const auto logValue = [](double value) { return static_cast<float>(std::log(1.0 + value)); };
+        const auto ratio = [totalSize](size_t value) { return static_cast<float>(static_cast<double>(value) / totalSize); };
+        const bool pe32 = u16(0) == 0x10b;
+        const size_t dirs = pe32 ? 96 : 112;
+        if ((!pe32 && u16(0) != 0x20b) || optSize < dirs) return;
+        const size_t sections = opt + optSize;
+        const size_t n = std::min<size_t>({ 96, ReadUInt16(bytes, pe + 6), (limit - sections) / 40 });
+        const size_t headers = u32(60), entry = u32(16);
+        const auto characteristics = ReadUInt16(bytes, pe + 22);
+        f[0] = static_cast<float>((characteristics >> 13) & 1);
+        f[1] = u32(64) != 0 ? 1.0f : 0.0f;
+        f[2] = u16(68);
+        f[3] = static_cast<float>((u16(70) >> 14) & 1);
+        f[4] = static_cast<float>(bytes[opt + 2] * 256 + bytes[opt + 3]);
+        f[5] = static_cast<float>(u16(40) * 256 + u16(42));
+        f[6] = static_cast<float>(u16(48) * 256 + u16(50));
+        f[7] = logValue(static_cast<double>(pe32 ? u32(72) : ReadUInt64(bytes, opt + 72)));
+        f[8] = logValue(static_cast<double>(pe32 ? u32(80) : ReadUInt64(bytes, opt + 88)));
+        f[9] = logValue(u32(4));
+        f[10] = logValue(u32(8));
+        f[11] = ratio(u32(4));
+        f[12] = ratio(u32(8));
+        f[13] = ratio(u32(56));
+        f[14] = ratio(headers);
+        f[15] = static_cast<float>(static_cast<std::int64_t>(headers) - static_cast<std::int64_t>(sections + 40 * n));
+
+        std::array<size_t, 16> addresses{}, lengths{};
+        const size_t count = std::min<size_t>({ u32(dirs - 4), addresses.size(), (optSize - dirs) / 8 });
+        for (size_t i = 0; i < count; ++i)
+        {
+            addresses[i] = u32(dirs + i * 8);
+            lengths[i] = u32(dirs + i * 8 + 4);
+            f[16 + i] = logValue(static_cast<double>(lengths[i]));
+            if (addresses[i] && lengths[i]) ++f[32];
+        }
+        f[33] = ratio(lengths[1]);
+        f[34] = ratio(lengths[4]);
+        f[35] = ratio(lengths[5]);
+        f[36] = ratio(lengths[12]);
+
+        size_t rawEnd = std::min(headers, totalSize), writable = 0;
+        size_t debug = limit, resource = limit;
+        double maxExpansion = 0.0, minExpansion = std::numeric_limits<double>::infinity();
+        for (size_t i = 0; i < n; ++i)
+        {
+            const size_t s = sections + 40 * i;
+            const size_t virtualSize = ReadUInt32(bytes, s + 8), rva = ReadUInt32(bytes, s + 12);
+            const size_t rawSize = ReadUInt32(bytes, s + 16), raw = ReadUInt32(bytes, s + 20);
+            const auto flags = ReadUInt32(bytes, s + 36);
+            if (flags & 0x80000000u) { ++f[37]; writable += rawSize; }
+            if (flags & 0x20000000u) ++f[38];
+            if (virtualSize > rawSize) ++f[39];
+            if (rawSize == 0) continue;
+            if (raw + rawSize <= totalSize) rawEnd = std::max(rawEnd, raw + rawSize);
+            const double expansion = static_cast<double>(virtualSize) / rawSize;
+            maxExpansion = std::max(maxExpansion, expansion);
+            minExpansion = std::min(minExpansion, expansion);
+            if (entry >= rva && entry - rva < std::max(virtualSize, rawSize)) f[40] = ratio(rawSize);
+            const auto map = [&](size_t target) {
+                if (!target || target < rva || target - rva >= rawSize) return limit;
+                return std::min(raw + (target - rva), limit);
+            };
+            if (debug == limit) debug = map(addresses[6]);
+            if (resource == limit) resource = map(addresses[2]);
+        }
+        f[41] = ratio(writable);
+        f[42] = logValue(maxExpansion);
+        if (std::isfinite(minExpansion)) f[43] = logValue(minExpansion);
+        const size_t overlay = totalSize - rawEnd;
+        const size_t certificateEnd = addresses[4] + lengths[4];
+        const bool hasCertificate = addresses[4] >= rawEnd && lengths[4] >= 8 && certificateEnd <= totalSize;
+        f[44] = logValue(static_cast<double>(overlay));
+        f[45] = ratio(overlay - (hasCertificate ? lengths[4] : 0));
+        f[46] = hasCertificate && certificateEnd == totalSize ? 1.0f : 0.0f;
+        ReadFlashDebug(bytes, limit, debug, lengths[6], f);
+        ReadFlashResources(bytes, limit, resource, lengths[2], f);
+        f[57] = static_cast<float>(ComputeRegionEntropy(bytes, 0, 4096));
+        f[58] = static_cast<float>(ComputeRegionEntropy(bytes, 0, std::min<size_t>(headers, 16384)));
+        f[59] = static_cast<float>(ComputeRegionEntropy(bytes, 0, std::min<size_t>(pe, 4096)));
+        f[60] = static_cast<float>((characteristics >> 9) & 1);
+        f[61] = logValue(static_cast<double>(pe32 ? u32(28) : ReadUInt64(bytes, opt + 24)));
+    }
+
     void AppendFlashFeatureValues(const CommonStats& stats, size_t headLength, size_t totalSize,
                                   double hMin, double hMax, double hMean, double hVar,
                                   double tMin, double tMax, double tMean, double tVar,
@@ -1121,7 +1263,7 @@ Options.SetIntraOpNumThreads(1);
         size_t headLength = std::min(bytes.size(), kFlashRegionSize);
 
         float peValues[5]{};
-        ParsePeHeader(bytes, peValues);
+        ParsePeHeader(bytes, peValues, headLength);
 
         AppendFlashFeatureValues(
             unified.Head,
@@ -1137,6 +1279,7 @@ Options.SetIntraOpNumThreads(1);
             unified.TailVar,
             peValues,
             features);
+        AppendFlashPeFeatures(bytes, bytes.size(), features);
     }
 
     // T4：从分区域读取的 head/tail 计算 Flash 特征（数学等价于全量统一扫描：
@@ -1180,6 +1323,7 @@ Options.SetIntraOpNumThreads(1);
             tVar,
             peValues,
             features);
+        AppendFlashPeFeatures(head, totalSize, features);
     }
 
     void AppendFlashFeatures(const std::vector<std::uint8_t>& bytes, std::vector<float>& features)
@@ -1279,6 +1423,21 @@ Options.SetIntraOpNumThreads(1);
         AppendProSectionStats(bytes, tailStart, tailLength, fileSize, features, base + kProRawStatFeaturesPerSection * 2);
     }
 
+    // 与 ProHybridFeatureExtractor.ComputeSectionEntropy 保持相同的采样上限和整数步长。
+    // 调用方已把 length 截断到文件中实际可用的节区长度。
+    double ComputeSectionEntropy(const std::vector<std::uint8_t>& bytes, size_t start, size_t length)
+    {
+        constexpr size_t maxSamples = 128 * 1024;
+        if (length <= maxSamples)
+            return ComputeRegionEntropy(bytes, start, length);
+
+        std::array<long long, 256> counts{};
+        const size_t step = length / maxSamples;
+        for (size_t i = 0; i < maxSamples; ++i)
+            ++counts[bytes[start + i * step]];
+        return ComputeEntropy(counts, maxSamples);
+    }
+
     void AppendProStructuralFeatures(const std::vector<std::uint8_t>& bytes, std::vector<float>& features)
     {
         std::array<float, kProStructuralFeatureCount> values{};
@@ -1360,7 +1519,7 @@ Options.SetIntraOpNumThreads(1);
             if (rawPointer < bytes.size())
                 availableRawSize = std::min(static_cast<size_t>(rawSize), bytes.size() - rawPointer);
 
-            double entropy = availableRawSize > 0 ? ComputeRegionEntropy(bytes, rawPointer, availableRawSize) : 0;
+            double entropy = availableRawSize > 0 ? ComputeSectionEntropy(bytes, rawPointer, availableRawSize) : 0;
             entropySum += entropy;
             entropySquaredSum += entropy * entropy;
             minEntropy = std::min(minEntropy, entropy);
@@ -1935,8 +2094,7 @@ Options.SetIntraOpNumThreads(1);
             return features.size() == static_cast<size_t>(kProHybridFeatureCount);
         }
         default:
-            AppendStandardFeatures(bytes, features);
-            return features.size() == kStandardFeatureCount;
+            return false;
         }
     }
 
@@ -1953,7 +2111,7 @@ Options.SetIntraOpNumThreads(1);
         case XdowsModelNativeModeAdaptive:
             return 0;
         default:
-            return kStandardFeatureCount;
+            throw std::invalid_argument("invalid-model-mode");
         }
     }
 
@@ -2096,7 +2254,7 @@ Options.SetIntraOpNumThreads(1);
     // 任何不符都返回 false，由调用方转成 pro-manifest-invalid 使 Initialize 失败，不做静默降级。
     // ---------------------------------------------------------------------------------
     constexpr int kProManifestSchemaVersion = 1;
-    constexpr int kProFeatureSchemaVersion = 4;
+    constexpr int kProFeatureSchemaVersion = 5;
 
     struct ProManifestFields
     {
@@ -2486,12 +2644,9 @@ Options.SetIntraOpNumThreads(1);
             if (json.empty())
                 return false;
 
-            // Adaptive 根会话按 Standard 模式匹配清单。
-            const char* expectedMode = "Standard";
-            if (mode == XdowsModelNativeModeFlash)
-                expectedMode = "Flash";
-            else if (mode == XdowsModelNativeModePro)
-                expectedMode = "Pro";
+            if (mode != XdowsModelNativeModeFlash && mode != XdowsModelNativeModePro)
+                return false;
+            const char* expectedMode = mode == XdowsModelNativeModeFlash ? "Flash" : "Pro";
 
             size_t position = json.find("\"ModelMode\"");
             if (position == std::string::npos)
@@ -2539,7 +2694,7 @@ Options.SetIntraOpNumThreads(1);
         case XdowsModelNativeModeAdaptive:
             return L"Xdows-Model-Pro.onnx";
         default:
-            return L"Xdows-Model.onnx";
+            throw std::invalid_argument("invalid-model-mode");
         }
     }
 
@@ -2554,7 +2709,7 @@ Options.SetIntraOpNumThreads(1);
         case XdowsModelNativeModeAdaptive:
             return L"Adaptive";
         default:
-            return L"Standard";
+            throw std::invalid_argument("invalid-model-mode");
         }
     }
 
@@ -2664,10 +2819,10 @@ Options.SetIntraOpNumThreads(1);
     // 两者都为空（例如传入了未初始化的句柄）时回退到进程级默认值。
     float FixedThresholdForMode(NativeSession* session, int mode)
     {
-        int index = ClampModeIndex(mode);
+        int index = ThresholdIndex(mode);
         if (session == nullptr)
             return g_fixedThresholds[index];
-        if (mode == XdowsModelNativeModePro && session->AdaptivePro)
+        if (index == XdowsModelNativeModePro && session->AdaptivePro)
             return session->AdaptivePro->Thresholds.Fixed[index];
         if (mode == XdowsModelNativeModeFlash && session->AdaptiveFlash)
             return session->AdaptiveFlash->Thresholds.Fixed[index];
@@ -2676,10 +2831,10 @@ Options.SetIntraOpNumThreads(1);
 
     float RecommendedThresholdForMode(NativeSession* session, int mode)
     {
-        int index = ClampModeIndex(mode);
+        int index = ThresholdIndex(mode);
         if (session == nullptr)
             return g_fixedThresholds[index];
-        if (mode == XdowsModelNativeModePro && session->AdaptivePro)
+        if (index == XdowsModelNativeModePro && session->AdaptivePro)
             return session->AdaptivePro->Thresholds.Recommended[index];
         if (mode == XdowsModelNativeModeFlash && session->AdaptiveFlash)
             return session->AdaptiveFlash->Thresholds.Recommended[index];
@@ -2913,7 +3068,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeInitialize(
 
     *session = nullptr;
 
-    if (mode < XdowsModelNativeModeStandard || mode > XdowsModelNativeModeAdaptive)
+    if (mode < XdowsModelNativeModeFlash || mode > XdowsModelNativeModeAdaptive)
         return XdowsModelNativeStatusInvalidArgument;
 
     std::filesystem::path modelPath = ResolveModelPath(modelDirectory, mode);
@@ -2939,7 +3094,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeInitialize(
     }
 }
 
-// T4：Flash/Adaptive 走分区域读取（只读 head+tail），Standard/Pro 保持全量读取。
+// T4：Flash/Adaptive 走分区域读取（只读 head+tail），Pro 保持全量读取。
     bool ScanViaRegions(NativeSession* nativeSession,
                         const std::filesystem::path& path,
                         XDOWS_MODEL_NATIVE_SCAN_RESULT* result,
@@ -3085,8 +3240,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeScanFile(
     }
 
     bool ok;
-    if (nativeSession->Mode == XdowsModelNativeModeStandard ||
-        nativeSession->Mode == XdowsModelNativeModePro)
+    if (nativeSession->Mode == XdowsModelNativeModePro)
     {
         ok = ScanViaFullRead(nativeSession, path, result, inputSize);
     }
@@ -3119,16 +3273,14 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeConfigureThresho
     if (fixedThresholds == nullptr)
         return XdowsModelNativeStatusInvalidArgument;
 
-    for (int i = 0; i < 3; i++)
+    for (size_t i = 0; i < g_fixedThresholds.size(); i++)
     {
         float value = fixedThresholds[i];
         if (!std::isfinite(value) || value < 0.0f || value > 100.0f)
             return XdowsModelNativeStatusInvalidArgument;
     }
 
-    g_fixedThresholds[0] = fixedThresholds[0];
-    g_fixedThresholds[1] = fixedThresholds[1];
-    g_fixedThresholds[2] = fixedThresholds[2];
+    std::copy_n(fixedThresholds, g_fixedThresholds.size(), g_fixedThresholds.begin());
     g_autoThresholdSelection = autoThresholdSelection != 0;
     return XdowsModelNativeStatusOk;
 }
@@ -3149,14 +3301,14 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
 
     auto* nativeSession = static_cast<NativeSession*>(session);
 
-    // Adaptive 不支持直接特征推理，对齐 Managed：PredictWithMlNet 只走 Standard 会话。
+    // Adaptive 需要原文件，不支持直接特征推理。
     if (nativeSession->Mode == XdowsModelNativeModeAdaptive)
     {
         SetError(result, XdowsModelNativeStatusInvalidArgument, L"predict-unsupported-for-adaptive", inputSize);
         return XdowsModelNativeStatusInvalidArgument;
     }
 
-    // Pro 支持五维融合概率向量直跑融合模型，或固定 5141 维混合向量按分支推理。
+    // Pro 支持五维融合概率向量直跑融合模型，或 5203 维混合向量按分支推理。
     bool proFusionVector = false;
     if (nativeSession->Mode == XdowsModelNativeModePro)
     {
@@ -3170,16 +3322,10 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
             return XdowsModelNativeStatusInvalidArgument;
         }
     }
-    else
+    else if (nativeSession->Mode != XdowsModelNativeModeFlash || featureCount != kFlashFeatureCount)
     {
-        int expected = nativeSession->Mode == XdowsModelNativeModeFlash
-            ? kFlashFeatureCount
-            : kStandardFeatureCount;
-        if (featureCount != expected)
-        {
-            SetError(result, XdowsModelNativeStatusInvalidArgument, L"feature-count-mismatch", inputSize);
-            return XdowsModelNativeStatusInvalidArgument;
-        }
+        SetError(result, XdowsModelNativeStatusInvalidArgument, L"feature-count-mismatch", inputSize);
+        return XdowsModelNativeStatusInvalidArgument;
     }
 
     std::vector<float> values(features, features + static_cast<size_t>(featureCount));
@@ -3198,7 +3344,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
 
     ApplyFinalVerdict(result, nativeSession, nativeSession->Mode, probability, inputSize);
 
-    // 与 Managed PredictWithMlNet 一样，直接特征推理不产出检测名。
+    // 直接特征推理不产出检测名。
     if (result->DetectionName != nullptr)
     {
         XdowsModelNativeFreeString(result->DetectionName);
@@ -3214,7 +3360,7 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeGetSessionInfo(
 {
     if (session == nullptr || info == nullptr)
         return XdowsModelNativeStatusInvalidArgument;
-    if (info->Size < static_cast<int>(sizeof(XDOWS_MODEL_NATIVE_SESSION_INFO)))
+    if (info->Size != static_cast<int>(sizeof(XDOWS_MODEL_NATIVE_SESSION_INFO)))
         return XdowsModelNativeStatusInvalidArgument;
 
     auto* nativeSession = static_cast<NativeSession*>(session);
@@ -3222,10 +3368,8 @@ extern "C" XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeGetSessionInfo(
     info->Mode = nativeSession->Mode;
     info->FeatureCount = nativeSession->FeatureCount;
     info->AutoThresholdSelection = nativeSession->Thresholds.AutoSelection ? 1 : 0;
-    info->FixedStandard = FixedThresholdForMode(nativeSession, XdowsModelNativeModeStandard);
     info->FixedFlash = FixedThresholdForMode(nativeSession, XdowsModelNativeModeFlash);
     info->FixedPro = FixedThresholdForMode(nativeSession, XdowsModelNativeModePro);
-    info->RecommendedStandard = RecommendedThresholdForMode(nativeSession, XdowsModelNativeModeStandard);
     info->RecommendedFlash = RecommendedThresholdForMode(nativeSession, XdowsModelNativeModeFlash);
     info->RecommendedPro = RecommendedThresholdForMode(nativeSession, XdowsModelNativeModePro);
     info->ModelPath = DuplicateString(nativeSession->ModelPath.wstring());

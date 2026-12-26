@@ -2,7 +2,7 @@ namespace Xdows_Model_Config;
 
 public static class FeatureSchema
 {
-    public const int Version = 4;
+    public const int Version = 5;
 
     /// <summary>
     /// 特征提取器实现的显式修订号，与描述布局的 <see cref="Version"/> 相互独立。
@@ -13,8 +13,9 @@ public static class FeatureSchema
     public const int ExtractorRevision = 1;
 
     public const int StandardFeatureCount = 299;
-    public const int FlashFeatureCount = 66;
-    public const int ProHybridFeatureCount = 5141;
+    public const int FlashPeCount = 62;
+    public const int FlashFeatureCount = 66 + FlashPeCount;
+    public const int ProHybridFeatureCount = ProImportBehaviorOffset + ProImportBehaviorCount;
     public const int ProRawStatCount = 120;
     public const int ProStructuralCount = 32;
     public const int ProImportBehaviorCount = ImportHashConfig.DllHashDimensions + ImportHashConfig.ApiHashDimensions + ProImportStatsCount;
@@ -68,37 +69,26 @@ public class TrainingConfig
     public string BlackFolder { get; set; } = "D:\\Code\\Model\\Files\\Black";
     public string WhiteFolder { get; set; } = "D:\\Code\\Model\\Files\\White";
     public string FeatureCacheFolder { get; set; } = "D:\\Code\\Model\\Files\\Feature";
-    public string ModelPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model.zip");
-    public string OnnxPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model.onnx");
     public string FlashModelPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model-Flash.zip");
     public string FlashOnnxPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model-Flash.onnx");
     public string ProModelPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model-Pro.zip");
     public string ProOnnxPath { get; set; } = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "Xdows-Model-Pro.onnx");
 
-    public double StandardThreshold { get; set; } = 92.0;
     public double FlashThreshold { get; set; } = 96.0;
     public double ProThreshold { get; set; } = 94.0;
 
-    public double LearningRate { get; set; } = 0.025;
-    public int NumberOfLeaves { get; set; } = 127;
-    public int MinimumExampleCountPerLeaf { get; set; } = 16;
-    public int NumberOfIterations { get; set; } = 1400;
-    public double StandardL1Regularization { get; set; } = 0.02;
-    public double StandardL2Regularization { get; set; } = 0.4;
-    public int StandardMaximumTreeDepth { get; set; } = 10;
-    public double StandardFeatureFraction { get; set; } = 0.9;
-    public double StandardSubsampleFraction { get; set; } = 0.85;
-    public double StandardTargetFalsePositiveRate { get; set; } = 0.005;
     public int? RandomSeed { get; set; } = 43846;
 
-    public double FlashLearningRate { get; set; } = 0.1;
-    public int FlashNumberOfLeaves { get; set; } = 31;
-    public int FlashMinimumExampleCountPerLeaf { get; set; } = 8;
-    public int FlashNumberOfIterations { get; set; } = 800;
+    public double FlashTargetFalsePositiveRate { get; set; } = 0.005;
+    public double FlashLearningRate { get; set; } = 0.075;
+    public int FlashNumberOfLeaves { get; set; } = 63;
+    public int FlashMinimumExampleCountPerLeaf { get; set; } = 12;
+    public int FlashNumberOfIterations { get; set; } = 640;
     public double FlashL1Regularization { get; set; } = 0.01;
     public double FlashL2Regularization { get; set; } = 0.2;
-    public int FlashMaximumTreeDepth { get; set; } = 5;
+    public int FlashMaximumTreeDepth { get; set; } = 8;
 
+    public double ProTargetFalsePositiveRate { get; set; } = 0.005;
     public double ProLearningRate { get; set; } = 0.01;
     public int ProNumberOfLeaves { get; set; } = 63;
     public int ProMinimumExampleCountPerLeaf { get; set; } = 10;
@@ -186,28 +176,10 @@ public class TrainingConfig
         Console.WriteLine($"正类权重: {ResolveWeightOfPositiveExamples():F4}");
     }
 
-    public void PrintStandardConfig()
-    {
-        Console.WriteLine("=== Standard 模型配置 ===");
-        Console.WriteLine($"学习率 (Learning Rate): {LearningRate}");
-        Console.WriteLine($"叶子数 (Number of Leaves): {NumberOfLeaves}");
-        Console.WriteLine($"最小叶节点样本数: {MinimumExampleCountPerLeaf}");
-        Console.WriteLine($"迭代次数 (Iterations): {NumberOfIterations}");
-        Console.WriteLine($"L1 正则化: {StandardL1Regularization}");
-        Console.WriteLine($"L2 正则化: {StandardL2Regularization}");
-        Console.WriteLine($"最大树深度: {StandardMaximumTreeDepth}");
-        Console.WriteLine($"特征采样比例: {StandardFeatureFraction}");
-        Console.WriteLine($"样本采样比例: {StandardSubsampleFraction}");
-        Console.WriteLine($"阈值校准目标 FPR: {StandardTargetFalsePositiveRate:P2}");
-        Console.WriteLine($"判毒阈值: {StandardThreshold}%");
-        Console.WriteLine($"随机种子: {RandomSeed}");
-        PrintThreadingConfig();
-        Console.WriteLine("========================");
-    }
-
     public void PrintFlashConfig()
     {
         Console.WriteLine("=== Flash 模型配置 ===");
+        Console.WriteLine($"特征维度：{FeatureSchema.FlashFeatureCount}，校准集目标 FPR ≤ {FlashTargetFalsePositiveRate:P2}");
         Console.WriteLine($"学习率 (Learning Rate): {FlashLearningRate}");
         Console.WriteLine($"叶子数 (Number of Leaves): {FlashNumberOfLeaves}");
         Console.WriteLine($"最小叶节点样本数: {FlashMinimumExampleCountPerLeaf}");
@@ -239,7 +211,7 @@ public class TrainingConfig
         Console.WriteLine($"判毒阈值: {ProThreshold}%");
         Console.WriteLine($"Raw 统计特征: 3 段 × 40 维 = 120 维 (固定)");
         Console.WriteLine($"导入行为特征: DLL {ImportHashConfig.DllHashDimensions} + API {ImportHashConfig.ApiHashDimensions} + 统计 {FeatureSchema.ProImportStatsCount} 维 ({ImportHashConfig.Algorithm}, 种子 {ImportHashConfig.Seed})");
-        Console.WriteLine($"总特征维度: {FeatureSchema.ProHybridFeatureCount} (299 + 66 + 120 + 32 + {FeatureSchema.ProImportBehaviorCount})");
+        Console.WriteLine($"总特征维度: {FeatureSchema.ProHybridFeatureCount} (299 + {FeatureSchema.FlashFeatureCount} + 120 + 32 + {FeatureSchema.ProImportBehaviorCount})");
         Console.WriteLine($"外层切分方式: {(ProSplitMode == ProDatasetSplitMode.TimeOrdered ? "时间切分" : "分层随机切分")}，测试集比例: {ResolveProTestFraction():P2}");
         Console.WriteLine($"内容哈希去重: {ProDeduplicateByContentHash}");
         Console.WriteLine("========================");

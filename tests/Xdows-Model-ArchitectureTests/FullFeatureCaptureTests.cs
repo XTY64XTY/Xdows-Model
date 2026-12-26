@@ -9,8 +9,8 @@ namespace Xdows_Model_ArchitectureTests;
 /// <summary>
 /// 非 Flash 路径的特征基线（入口 --capture-full-features / --compare-full-features）。
 /// 采集：按固定种子抽样真实样本（每类随机若干 + 显式纳入的大文件 + 最大的几个），附上边界尺寸的合成文件，
-/// 记录 Standard（299 维）、Pro（5141 维）、级联 Pro 输入（<see cref="AdaptiveFeatureComposer.ComposePro"/>，5141 维）、
-/// 级联 Flash 输入（<see cref="FlashFeatureExtractor.ExtractFeatures(string)"/>，66 维）四个向量的全部位，
+/// 记录 Standard（299 维）、Pro（5203 维）、级联 Pro 输入（<see cref="AdaptiveFeatureComposer.ComposePro"/>，5203 维）、
+/// 级联 Flash 输入（<see cref="FlashFeatureExtractor.ExtractFeatures(string)"/>，128 维）四个向量的全部位，
 /// 以及 Adaptive 级联的判定/概率/最终模式和各阶段耗时，写入采集文件。
 /// 比对：按同一文件列表重新提取，要求状态与每一位都一致，并按文件大小分桶输出提取耗时（ns/byte）。
 /// 优化只许省时间、不许动特征：改动前后的构建各跑一遍即可证明。
@@ -778,7 +778,7 @@ internal static class FullFeatureCaptureTests
 
         foreach ((string Title, string Key) in new[]
                  {
-                     ("Standard（299 维，整文件）", "Standard"), ("Pro（5141 维，整文件）", "Pro"),
+                     ("Standard（299 维，整文件）", "Standard"), ("Pro（5203 维，整文件）", "Pro"),
                      ("ComposePro（级联 Pro 输入）", "CascadePro"), ("Adaptive 级联整条（含文件 I/O）", "Adaptive")
                  })
         {

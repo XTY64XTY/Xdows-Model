@@ -6,7 +6,7 @@ namespace Xdows_Model_ArchitectureTests;
 
 /// <summary>
 /// Pro 训练端与推理端特征等价性检查（入口 --check-pro-equivalence）。
-/// 训练端用 <see cref="ProHybridFeatureExtractor.ExtractFromBytes"/> 一次性提取整份 5141 维向量；
+/// 训练端用 <see cref="ProHybridFeatureExtractor.ExtractFromBytes"/> 一次性提取整份 5203 维向量；
 /// 推理端（Adaptive 级联）由 Standard/Flash/ProRawStat/Structural/Import 各提取器分别提取后经
 /// <see cref="AdaptiveFeatureComposer.ComposePro"/> 拼接。对真实样本逐位比较两份向量，
 /// 并单独比较 Flash 切片与 <see cref="FlashFeatureExtractor.ExtractFromBytes"/> 的输出，要求 0 处不一致。

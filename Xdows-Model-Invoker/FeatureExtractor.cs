@@ -1,4 +1,6 @@
+using System.Numerics;
 using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
 using Xdows_Model_Config;
 
 namespace Xdows_Model_Invoker;
@@ -14,7 +16,7 @@ internal static class ByteAnalysisHelper
             return false;
 
         int peOffset = BitConverter.ToInt32(bytes, 60);
-        if (peOffset < 0 || peOffset + 4 > bytes.Length)
+        if (peOffset < 0 || peOffset > bytes.Length - 4)
             return false;
 
         return bytes[peOffset] == 'P' && bytes[peOffset + 1] == 'E';
@@ -29,7 +31,7 @@ internal static class ByteAnalysisHelper
             return false;
 
         int peOffset = BitConverter.ToInt32(header.Slice(60, 4));
-        if (peOffset < 0 || peOffset + 4 > header.Length)
+        if (peOffset < 0 || peOffset > header.Length - 4)
             return false;
 
         return header[peOffset] == 'P' && header[peOffset + 1] == 'E';
@@ -137,74 +139,73 @@ internal static class ByteAnalysisHelper
         out int zeroRunCount, out long totalZeroRunLength,
         out int maxNonZeroRun, out long totalNonZeroRunLength, out int nonZeroRunCount)
     {
-        printableCount = 0;
-        controlCount = 0;
-        whitespaceCount = 0;
-        letterCount = 0;
-        digitCount = 0;
-        maxZeroRun = 0;
-        highByteCount = 0;
-        zeroRunCount = 0;
-        totalZeroRunLength = 0;
-        maxNonZeroRun = 0;
-        totalNonZeroRunLength = 0;
-        nonZeroRunCount = 0;
-        int currentZeroRun = 0;
-        int currentNonZeroRun = 0;
-
-        ReadOnlySpan<byte> clsSpan = ByteClass;
-        for (int i = 0; i < bytes.Length; i++)
+        // Flash 热路径：四路直方图避免连续相同字节串行更新同一个桶；分类只遍历 256 个桶。
+        Span<int> bins = stackalloc int[4 * 256];
+        bins.Clear();
+        int maxZero = 0, maxNonZero = 0, zeros = 0, nonZeros = 0;
+        int runStart = 0, i = 0;
+        bool zero = !bytes.IsEmpty && bytes[0] == 0;
+        if (Vector256.IsHardwareAccelerated)
         {
-            byte b = bytes[i];
-            byteCounts[b]++;
-
-            byte cls = clsSpan[b];
-            highByteCount += cls & 1;
-            whitespaceCount += (cls >> 1) & 1;
-            int printable = (cls >> 2) & 1;
-            printableCount += printable;
-            controlCount += printable ^ 1;
-            letterCount += (cls >> 3) & printable;
-            digitCount += (cls >> 4) & printable;
-
-            if (b == 0)
+            for (; i <= bytes.Length - 32; i += 32)
             {
-                if (currentNonZeroRun > 0)
+                var chunk = bytes.Slice(i, 32);
+                uint mask = Vector256.Equals(Vector256.Create<byte>(chunk), Vector256<byte>.Zero).ExtractMostSignificantBits();
+                // 把前一块末位接到最低位，异或的 1 正好是零 / 非零游程的边界。
+                uint changes = mask ^ ((mask << 1) | (zero ? 1u : 0u));
+                while (changes != 0)
                 {
-                    nonZeroRunCount++;
-                    totalNonZeroRunLength += currentNonZeroRun;
-                    if (currentNonZeroRun > maxNonZeroRun)
-                        maxNonZeroRun = currentNonZeroRun;
-                    currentNonZeroRun = 0;
+                    EndRun(i + BitOperations.TrailingZeroCount(changes));
+                    changes &= changes - 1;
                 }
-                currentZeroRun++;
-                if (currentZeroRun > maxZeroRun)
-                    maxZeroRun = currentZeroRun;
-            }
-            else
-            {
-                if (currentZeroRun > 0)
+                if (mask == uint.MaxValue)
                 {
-                    zeroRunCount++;
-                    totalZeroRunLength += currentZeroRun;
-                    currentZeroRun = 0;
+                    bins[0] += 32;
+                    continue;
                 }
-                currentNonZeroRun++;
+                for (int j = 0; j < 32; j += 4)
+                {
+                    bins[chunk[j]]++;
+                    bins[256 + chunk[j + 1]]++;
+                    bins[512 + chunk[j + 2]]++;
+                    bins[768 + chunk[j + 3]]++;
+                }
             }
         }
-
-        if (currentZeroRun > 0)
+        // 不足一块的尾部和没有 256 位向量指令的平台走标量路径。
+        for (; i < bytes.Length; i++)
         {
-            zeroRunCount++;
-            totalZeroRunLength += currentZeroRun;
+            byte value = bytes[i];
+            if ((value == 0) != zero) EndRun(i);
+            bins[value]++;
         }
-
-        if (currentNonZeroRun > 0)
+        if (!bytes.IsEmpty) EndRun(bytes.Length);
+        maxZeroRun = maxZero;
+        maxNonZeroRun = maxNonZero;
+        zeroRunCount = zeros;
+        nonZeroRunCount = nonZeros;
+        totalZeroRunLength = bins[0] + bins[256] + bins[512] + bins[768];
+        totalNonZeroRunLength = bytes.Length - totalZeroRunLength;
+        printableCount = whitespaceCount = letterCount = digitCount = highByteCount = 0;
+        for (int b = 0; b < 256; b++)
         {
-            nonZeroRunCount++;
-            totalNonZeroRunLength += currentNonZeroRun;
-            if (currentNonZeroRun > maxNonZeroRun)
-                maxNonZeroRun = currentNonZeroRun;
+            int count = bins[b] + bins[256 + b] + bins[512 + b] + bins[768 + b];
+            byteCounts[b] += count;
+            byte cls = ByteClass[b];
+            highByteCount += count * (cls & 1);
+            whitespaceCount += count * ((cls >> 1) & 1);
+            printableCount += count * ((cls >> 2) & 1);
+            letterCount += count * ((cls >> 3) & 1);
+            digitCount += count * ((cls >> 4) & 1);
+        }
+        controlCount = bytes.Length - printableCount;
+
+        void EndRun(int position)
+        {
+            if (zero) { zeros++; maxZero = Math.Max(maxZero, position - runStart); }
+            else { nonZeros++; maxNonZero = Math.Max(maxNonZero, position - runStart); }
+            zero = !zero;
+            runStart = position;
         }
     }
 
@@ -664,7 +665,7 @@ public class FeatureExtractor
         if (headerBytes.Length < 64) return;
 
         int peOffset = BitConverter.ToInt32(headerBytes.Slice(60, 4));
-        if (peOffset < 0 || peOffset + 24 > headerBytes.Length || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
+        if (peOffset < 0 || peOffset > headerBytes.Length - 24 || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
             return;
 
         features.PeNumberOfSections = BitConverter.ToInt16(headerBytes.Slice(peOffset + 6, 2));
@@ -690,6 +691,7 @@ public class FlashFileFeatures
 {
     public const int FeatureCount = FeatureSchema.FlashFeatureCount;
 
+    internal float[] PeStructure { get; } = new float[FeatureSchema.FlashPeCount];
     public long FileSize { get; set; }
     public double Entropy { get; set; }
     public double ZeroByteRatio { get; set; }
@@ -735,49 +737,7 @@ public class FlashFileFeatures
     public float[] ToFloatArray()
     {
         var features = new float[FeatureCount];
-        int idx = 0;
-
-        features[idx++] = (float)Math.Log(FileSize + 1);
-        features[idx++] = (float)Entropy;
-        features[idx++] = (float)ZeroByteRatio;
-        features[idx++] = (float)HighEntropyRatio;
-        features[idx++] = (float)PrintableCharRatio;
-        features[idx++] = (float)ControlCharRatio;
-        features[idx++] = (float)WhitespaceRatio;
-        features[idx++] = (float)LetterRatio;
-        features[idx++] = (float)DigitRatio;
-        features[idx++] = UniqueBytes;
-        features[idx++] = (float)MostCommonByteRatio;
-        features[idx++] = MaxZeroByteRun;
-        features[idx++] = (float)MeanByteValue;
-        features[idx++] = (float)ByteValueVariance;
-        features[idx++] = (float)ByteDistributionSkewness;
-        features[idx++] = (float)ByteDistributionKurtosis;
-        features[idx++] = (float)MeanZeroRunLength;
-        features[idx++] = ZeroRunCount;
-
-        for (int i = 0; i < 32; i++)
-            features[idx++] = ByteHistogram32[i];
-
-        features[idx++] = (float)LowByteRatio;
-        features[idx++] = MaxNonZeroByteRun;
-        features[idx++] = (float)MeanNonZeroRunLength;
-
-        features[idx++] = (float)HeadBlockEntropyMin;
-        features[idx++] = (float)HeadBlockEntropyMax;
-        features[idx++] = (float)HeadBlockEntropyMean;
-        features[idx++] = (float)HeadBlockEntropyVar;
-        features[idx++] = (float)TailBlockEntropyMin;
-        features[idx++] = (float)TailBlockEntropyMax;
-        features[idx++] = (float)TailBlockEntropyMean;
-        features[idx++] = (float)TailBlockEntropyVar;
-
-        features[idx++] = PeNumberOfSections;
-        features[idx++] = PeTimeDateStamp;
-        features[idx++] = PeCharacteristics;
-        features[idx++] = PeSizeOfHeaders;
-        features[idx++] = PeOptionalMagic;
-
+        WriteTo(features);
         return features;
     }
 
@@ -825,6 +785,7 @@ public class FlashFileFeatures
         destination[idx++] = PeCharacteristics;
         destination[idx++] = PeSizeOfHeaders;
         destination[idx++] = PeOptionalMagic;
+        PeStructure.CopyTo(destination[idx..]);
     }
 }
 
@@ -961,6 +922,7 @@ public class FlashFeatureExtractor
             return features;
 
         Span<long> byteCounts = stackalloc long[256];
+        byteCounts.Clear();
 
         ByteAnalysisHelper.ComputeCommonStatsSpan(headBytes, byteCounts,
             out int printableCount, out int controlCount, out int whitespaceCount,
@@ -1028,6 +990,7 @@ public class FlashFeatureExtractor
         }
 
         ParsePeHeader(headBytes, features);
+        FlashPeFeatures.Write(headBytes, actualFileSize, features.PeStructure);
 
         return features;
     }
@@ -1043,7 +1006,7 @@ public class FlashFeatureExtractor
         if (headerBytes.Length < 64) return;
 
         int peOffset = BitConverter.ToInt32(headerBytes.Slice(60, 4));
-        if (peOffset < 0 || peOffset + 24 > headerBytes.Length || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
+        if (peOffset < 0 || peOffset > headerBytes.Length - 24 || headerBytes[peOffset] != 'P' || headerBytes[peOffset + 1] != 'E')
             return;
 
         features.PeNumberOfSections = BitConverter.ToInt16(headerBytes.Slice(peOffset + 6, 2));
@@ -1141,53 +1104,7 @@ public class FileFeatures
     public float[] ToFloatArray()
     {
         var features = new float[FeatureCount];
-        int idx = 0;
-
-        for (int i = 0; i < 256; i++)
-            features[idx++] = (float)ByteFrequency[i];
-
-        features[idx++] = (float)Math.Log(FileSize + 1);
-        features[idx++] = (float)Entropy;
-        features[idx++] = (float)MinBlockEntropy;
-        features[idx++] = (float)MaxBlockEntropy;
-        features[idx++] = (float)MeanBlockEntropy;
-        features[idx++] = (float)BlockEntropyVariance;
-        features[idx++] = (float)MinEntropyBlockPosition;
-        features[idx++] = (float)MaxEntropyBlockPosition;
-        features[idx++] = (float)FirstBlockEntropy;
-        features[idx++] = (float)LastBlockEntropy;
-        features[idx++] = UniqueBytes;
-        features[idx++] = MostCommonByte;
-        features[idx++] = (float)MostCommonByteRatio;
-        features[idx++] = LeastCommonByte;
-        features[idx++] = (float)LeastCommonByteRatio;
-        features[idx++] = (float)PrintableCharRatio;
-        features[idx++] = (float)ControlCharRatio;
-        features[idx++] = (float)WhitespaceRatio;
-        features[idx++] = (float)LetterRatio;
-        features[idx++] = (float)DigitRatio;
-        features[idx++] = MaxZeroByteRun;
-        features[idx++] = (float)ZeroByteRatio;
-        features[idx++] = (float)HighEntropyRatio;
-        features[idx++] = (float)MeanByteValue;
-        features[idx++] = (float)ByteValueVariance;
-        features[idx++] = (float)ByteDistributionSkewness;
-        features[idx++] = (float)ByteDistributionKurtosis;
-        features[idx++] = (float)MeanZeroRunLength;
-        features[idx++] = ZeroRunCount;
-        features[idx++] = (float)LowByteRatio;
-        features[idx++] = MaxNonZeroByteRun;
-        features[idx++] = (float)MeanNonZeroRunLength;
-        features[idx++] = PeNumberOfSections;
-        features[idx++] = PeTimeDateStamp;
-        features[idx++] = PeCharacteristics;
-        features[idx++] = PeSizeOfHeaders;
-        features[idx++] = PeOptionalMagic;
-        features[idx++] = (float)HeadBlockEntropyMin;
-        features[idx++] = (float)HeadBlockEntropyMax;
-        features[idx++] = (float)HeadBlockEntropyMean;
-        features[idx++] = (float)HeadBlockEntropyVar;
-
+        WriteTo(features);
         return features;
     }
 
@@ -1228,6 +1145,9 @@ public class FileFeatures
         destination[idx++] = (float)MeanZeroRunLength;
         destination[idx++] = ZeroRunCount;
         destination[idx++] = (float)LowByteRatio;
+        // Pro-Standard 保留原始列序；仅 Flash 省略这两个重复比例。
+        destination[idx++] = (float)PrintableAsciiRatio;
+        destination[idx++] = (float)ExtendedAsciiRatio;
         destination[idx++] = MaxNonZeroByteRun;
         destination[idx++] = (float)MeanNonZeroRunLength;
         destination[idx++] = PeNumberOfSections;
@@ -1821,6 +1741,7 @@ public static class ProHybridFeatureExtractor
         features.TailBlockEntropyVar = tailBlockEntropyVar;
 
         FlashFeatureExtractor.ParsePeHeader(headBytes, features);
+        FlashPeFeatures.Write(headBytes, fileSize, features.PeStructure);
 
         return features;
     }

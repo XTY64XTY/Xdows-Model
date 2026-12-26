@@ -9,7 +9,6 @@ namespace Xdows_Model_Maker;
 internal enum FeatureCacheModelType
 {
     Flash,
-    Standard,
     Pro
 }
 
@@ -301,7 +300,6 @@ internal sealed class FeatureCacheStore
     private static int ResolveFeatureCount(FeatureCacheModelType modelType) => modelType switch
     {
         FeatureCacheModelType.Flash => FlashFileFeatures.FeatureCount,
-        FeatureCacheModelType.Standard => FileFeatures.FeatureCount,
         FeatureCacheModelType.Pro => ProHybridFileFeatures.FeatureCount,
         _ => throw new ArgumentOutOfRangeException(nameof(modelType))
     };
@@ -313,7 +311,7 @@ internal sealed class FeatureCacheStore
 
     /// <summary>
     /// 缓存键 = 模型类型 + 特征布局（Schema 版本与维度，或 Pro 的布局指纹）+ 提取器修订号。
-    /// 修订号 1 与引入该概念前的旧键完全一致（如 <c>flash:4:66</c>），修订号变化时追加 <c>:rN</c>，
+    /// 修订号 1 与引入该概念前的旧键完全一致（如 <c>flash:5:128</c>），修订号变化时追加 <c>:rN</c>，
     /// 使所有模型类型的旧缓存同时失效并重新提取。
     /// </summary>
     internal static string ResolveLayoutHash(FeatureCacheModelType modelType, int featureCount, int extractorRevision)

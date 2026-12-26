@@ -22,14 +22,14 @@ internal static class TrainingUiArchitectureTests
     {
         const string green = "\x1b[38;2;52;211;153m";
         const string reset = "\x1b[0m";
-        const string path = @"D:\Code\Xdows-Model\Xdows-Model-Maker\bin\x64\Debug\net11.0-windows10.0.26100.0\Xdows-Model.zip";
+        const string path = @"D:\Code\Xdows-Model\Xdows-Model-Maker\bin\x64\Debug\net11.0-windows10.0.26100.0\Xdows-Model-Flash.zip";
 
         // 路径超宽：保留行首说明和路径尾部（文件名），并沿用原来的颜色。
         string clipped = TrainingUi.TruncateLogLine($"{green}  ✓ ML.NET 模型已保存至: {path}{reset}", 64);
         string plain = TrainingUi.StripAnsi(clipped);
         if (TrainingUi.VisibleLength(clipped) > 64)
             throw new InvalidOperationException($"路径日志截断后仍有 {TrainingUi.VisibleLength(clipped)} 列。");
-        if (!plain.EndsWith(@"\Xdows-Model.zip") || !plain.Contains("ML.NET 模型已保存至: ") || !plain.Contains("…"))
+        if (!plain.EndsWith(@"\Xdows-Model-Flash.zip") || !plain.Contains("ML.NET 模型已保存至: ") || !plain.Contains("…"))
             throw new InvalidOperationException($"路径日志截断后应保留行首说明与文件名：{plain}。");
         if (!clipped.Contains(green))
             throw new InvalidOperationException($"路径日志截断后丢失了原有颜色：{Escaped(clipped)}。");
@@ -37,7 +37,7 @@ internal static class TrainingUiArchitectureTests
         // 行首说明长到路径尾部放不下：丢掉说明，只留路径尾部。
         string longHead = "这是一段非常非常长的说明文字用于占满整行宽度以至于路径尾部没有空间了";
         plain = TrainingUi.StripAnsi(TrainingUi.TruncateLogLine($"{green}{longHead}: {path}{reset}", 64));
-        if (!plain.StartsWith("…") || plain.Contains("说明文字") || !plain.EndsWith(@"\Xdows-Model.zip"))
+        if (!plain.StartsWith("…") || plain.Contains("说明文字") || !plain.EndsWith(@"\Xdows-Model-Flash.zip"))
             throw new InvalidOperationException($"行首过长时应只保留路径尾部：{plain}。");
 
         string logHint = TrainingUi.TruncateLogLine("训练日志已保存至: …\\training-logs\\training-20261220-070000.log", 48);
@@ -251,7 +251,7 @@ internal static class TrainingUiArchitectureTests
         Console.WriteLine("来自训练器的输出");
         Console.Error.WriteLine("来自 stderr 的输出");
         TrainingUi.Summary(
-            new[] { new TrainingModelOutcome("Standard", true, TimeSpan.FromSeconds(1), "model.zip", "model.onnx") },
+            new[] { new TrainingModelOutcome("Flash", true, TimeSpan.FromSeconds(1), "model.zip", "model.onnx") },
             TimeSpan.FromSeconds(2),
             10);
         TrainingUi.EndSession();
@@ -273,7 +273,7 @@ internal static class TrainingUiArchitectureTests
             if (content.Contains('\x1b'))
                 throw new InvalidOperationException("会话日志文件里残留了 ANSI 颜色序列。");
             // 摘要是 EndSession 之前最后写入的日志，必须出现在归档里。
-            foreach (string expected in new[] { "模型已保存", "来自训练器的输出", "来自 stderr 的输出", "训练摘要", "Standard" })
+            foreach (string expected in new[] { "模型已保存", "来自训练器的输出", "来自 stderr 的输出", "训练摘要", "Flash" })
             {
                 if (!content.Contains(expected))
                     throw new InvalidOperationException($"会话日志缺少“{expected}”：{content.Replace("\r", "").Replace("\n", " | ")}");

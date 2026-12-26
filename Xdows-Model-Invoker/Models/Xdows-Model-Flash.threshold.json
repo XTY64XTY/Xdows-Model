@@ -1,13 +1,13 @@
 {
   "SchemaVersion": 1,
   "ModelMode": "Flash",
-  "RecommendedThreshold": 52.60477066040039,
-  "SelectionMethod": "\u4EE3\u4EF7\u654F\u611F\uFF081 \u8BEF\u62A5 = 2.65 \u6F0F\u62A5\uFF09",
+  "RecommendedThreshold": 89.90776824951172,
+  "SelectionMethod": "Flash PE \u72EC\u7ACB\u6821\u51C6\uFF08FPR \u76EE\u6807 \u2264 0.50%\uFF09\uFF0C\u6307\u6807\u6765\u81EA\u5916\u5C42\u7559\u51FA\u96C6",
   "FalsePositiveCostRatio": 2.65,
-  "FalseNegative": 790,
-  "FalsePositive": 312,
-  "TruePositiveRate": 0.9412289837821752,
-  "FalsePositiveRate": 0.016335078534031412,
-  "EvaluatedSamples": 32542,
-  "GeneratedAt": "2026-12-20 17:23:14"
+  "FalseNegative": 700,
+  "FalsePositive": 82,
+  "TruePositiveRate": 0.9479708636836629,
+  "FalsePositiveRate": 0.004292519499555044,
+  "EvaluatedSamples": 32557,
+  "GeneratedAt": "2026-12-26 11:25:03"
 }

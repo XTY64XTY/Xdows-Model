@@ -187,8 +187,13 @@ internal sealed class ProStackingTrainer(MLContext mlContext, TrainingConfig con
         IDataView fusionTrainingData = _mlContext.Data.LoadFromEnumerable(oofRows);
         BeforeFusionFit?.Invoke(_mlContext);
         var fusionPipeline = _mlContext.BinaryClassification.Trainers.SdcaLogisticRegression(
-            labelColumnName: nameof(ProFusionTrainingData.Label),
-            featureColumnName: nameof(ProFusionTrainingData.Features));
+            new Microsoft.ML.Trainers.SdcaLogisticRegressionBinaryTrainer.Options
+            {
+                LabelColumnName = nameof(ProFusionTrainingData.Label),
+                FeatureColumnName = nameof(ProFusionTrainingData.Features),
+                // 单线程训练也要约束融合层，避免 SDCA 并行更新顺序改变输出。
+                NumberOfThreads = _config.TrainingThreadCount is > 0 ? _config.TrainingThreadCount : null
+            });
         var fusionModel = fusionPipeline.Fit(fusionTrainingData);
 
         Stopwatch finalTrainingStopwatch = Stopwatch.StartNew();
@@ -626,7 +631,7 @@ internal static class ProBranchHealth
     {
         int branchCount = FeatureSchema.ProFusionFeatureCount;
         List<string> branchNames = ProBranches.All.Select(branch => branch.ToString()).ToList();
-        double targetFpr = config.StandardTargetFalsePositiveRate;
+        double targetFpr = config.ProTargetFalsePositiveRate;
         if (!double.IsFinite(targetFpr) || targetFpr <= 0 || targetFpr >= 1)
             targetFpr = 0.005;
 

@@ -7,9 +7,7 @@ namespace Xdows_Model_Maker;
 
 public enum DataLoadMode
 {
-    Standard,
     FlashOnly,
-    Both,
     ProOnly,
     ProMetadataOnly,
     All
@@ -33,7 +31,7 @@ public class DataLoader
         return LoadData(config.BlackFolder, config.WhiteFolder, mode: mode);
     }
 
-    public static List<FileData> LoadData(string blackFolder, string whiteFolder, bool enableParallelLoading = true, DataLoadMode mode = DataLoadMode.Both)
+    public static List<FileData> LoadData(string blackFolder, string whiteFolder, bool enableParallelLoading = true, DataLoadMode mode = DataLoadMode.FlashOnly)
     {
         _currentMode = mode;
         var data = new List<FileData>();
@@ -150,7 +148,7 @@ public class DataLoader
             byte[] bytes = await File.ReadAllBytesAsync(file);
 
             // 内容哈希只在 Pro 数据加载模式下计算：Pro 训练需要它做重复样本去重，
-            // Standard / Flash 训练用不到，避免让大目录的数据加载多付一遍哈希开销。
+            // Flash 训练用不到，避免让大目录的数据加载多付一遍哈希开销。
             if (_currentMode is DataLoadMode.ProOnly or DataLoadMode.All)
                 fileData.ContentHash = Convert.ToHexString(SHA256.HashData(bytes));
 
@@ -170,46 +168,21 @@ public class DataLoader
                         fileData.FlashFeatures = FlashFeatureExtractor.ExtractFromBytes(bytes);
                     }
                     break;
-                case DataLoadMode.Standard:
-                    {
-                        fileData.Features = FeatureExtractor.ExtractFromBytes(bytes);
-                    }
-                    break;
-                case DataLoadMode.Both:
                 case DataLoadMode.All:
+                    fileData.FlashFeatures = FlashFeatureExtractor.ExtractFromBytes(bytes);
+                    fileData.ProFeaturesAttempted = true;
+                    try
                     {
-                        fileData.Features = FeatureExtractor.ExtractFromBytes(bytes);
-                        bool flashFeaturesAvailable = true;
-                        try
-                        {
-                            fileData.FlashFeatures = FlashFeatureExtractor.ExtractFromBytes(bytes);
-                        }
-                        catch (NotSupportedException)
-                        {
-                            flashFeaturesAvailable = false;
-                            fileData.FlashFeatures = new FlashFileFeatures();
-                        }
-
-                        if (_currentMode == DataLoadMode.All)
-                        {
-                            fileData.ProFeaturesAttempted = true;
-                            if (flashFeaturesAvailable)
-                            {
-                                try
-                                {
-                                    fileData.ProFeatures = AdaptiveFeatureComposer.ComposePro(
-                                        bytes,
-                                        fileData.Features.ToFloatArray(),
-                                        fileData.FlashFeatures.ToFloatArray());
-                                }
-                                catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
-                                {
-                                    fileData.ProFeatures = null;
-                                }
-                            }
-                        }
+                        fileData.ProFeatures = AdaptiveFeatureComposer.ComposePro(
+                            bytes, FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray(), fileData.FlashFeatures.ToFloatArray());
+                    }
+                    catch (Exception ex) when (ex is NotSupportedException or ArgumentException)
+                    {
+                        fileData.ProFeatures = null;
                     }
                     break;
+                default:
+                    throw new ArgumentOutOfRangeException(nameof(_currentMode));
             }
 
             results[index] = fileData;

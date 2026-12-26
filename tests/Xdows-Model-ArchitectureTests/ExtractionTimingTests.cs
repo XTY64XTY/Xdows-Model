@@ -174,7 +174,7 @@ internal static class ExtractionTimingTests
     {
         foreach ((string Title, Func<Row, long> PickNs) in new (string, Func<Row, long>)[]
                  {
-                     ("Standard（299 维）", row => row.StandardNs), ("Pro（5141 维）", row => row.ProNs)
+                     ("Standard（299 维）", row => row.StandardNs), ("Pro（5203 维）", row => row.ProNs)
                  })
         {
             Console.WriteLine($"  TIME 提取 {Title}");

@@ -65,7 +65,6 @@ if ($nativeAvailable) {
 }
 
 $requiredModels = @(
-    "Xdows-Model.onnx",
     "Xdows-Model-Flash.onnx",
     "Xdows-Model-Pro.onnx",
     "Xdows-Model-Pro-Standard.onnx",
@@ -116,6 +115,7 @@ try {
     if ([string]::IsNullOrWhiteSpace($SamplePath)) {
         $SamplePath = $callerExe
     }
+    $SamplePath = (Resolve-Path -LiteralPath $SamplePath).Path
 
     $managedSamples = @($SamplePath, $truncatedPePath, $nonPePath, $emptyPath)
     $nativeSamples = if ($nativeAvailable) { @($SamplePath) } else { @() }
@@ -154,6 +154,52 @@ public static class XdowsModelNativeProbe
     [DllImport("Xdows-Model-Native.dll", CallingConvention = CallingConvention.StdCall)]
     public static extern void XdowsModelNativeFreeString(IntPtr value);
 
+    [StructLayout(LayoutKind.Sequential)]
+    public struct SessionInfo
+    {
+        public int Size, Mode, FeatureCount, AutoThresholdSelection;
+        public float FixedFlash, FixedPro, RecommendedFlash, RecommendedPro;
+        public IntPtr ModelPath;
+    }
+
+    [DllImport("Xdows-Model-Native.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int XdowsModelNativeGetSessionInfo(IntPtr session, ref SessionInfo info);
+
+    [DllImport("Xdows-Model-Native.dll", CallingConvention = CallingConvention.StdCall)]
+    public static extern int XdowsModelNativeConfigureThresholds(float[] thresholds, int autoSelection);
+
+    public static void CheckContract(string modelDirectory)
+    {
+        IntPtr handle;
+        foreach (int mode in new[] { -1, 3 })
+            if (XdowsModelNativeInitialize(modelDirectory, mode, out handle) != 1 || handle != IntPtr.Zero)
+                throw new InvalidOperationException("Invalid mode accepted: " + mode);
+
+        if (XdowsModelNativeConfigureThresholds(new[] { 87f, 91f }, 0) != 0)
+            throw new InvalidOperationException("Could not configure Flash/Pro thresholds.");
+        handle = IntPtr.Zero;
+        try
+        {
+            if (XdowsModelNativeInitialize(modelDirectory, 2, out handle) != 0)
+                throw new InvalidOperationException("Could not initialize Adaptive.");
+            int size = Marshal.SizeOf(typeof(SessionInfo));
+            var info = new SessionInfo { Size = size + 2 * sizeof(float) };
+            if (XdowsModelNativeGetSessionInfo(handle, ref info) != 1)
+                throw new InvalidOperationException("Obsolete session layout accepted.");
+            info.Size = size;
+            if (XdowsModelNativeGetSessionInfo(handle, ref info) != 0 ||
+                String.IsNullOrEmpty(ReadAndFree(info.ModelPath)) || info.Mode != 2 || info.FeatureCount != 0 ||
+                info.AutoThresholdSelection != 0 || info.FixedFlash != 87f || info.FixedPro != 91f ||
+                info.RecommendedFlash != 87f || info.RecommendedPro != 91f)
+                throw new InvalidOperationException("Invalid Adaptive session info or threshold order.");
+        }
+        finally
+        {
+            if (handle != IntPtr.Zero) XdowsModelNativeShutdown(handle);
+            XdowsModelNativeConfigureThresholds(new[] { 96f, 94f }, 1);
+        }
+    }
+
     public static string ReadAndFree(IntPtr value)
     {
         if (value == IntPtr.Zero)
@@ -180,6 +226,7 @@ public static class XdowsModelNativeProbe
 
         Add-Type -TypeDefinition $source
         [XdowsModelNativeProbe]::SetDllDirectory($nativeDir) | Out-Null
+        [XdowsModelNativeProbe]::CheckContract($modelDir)
     }
 
     function Invoke-ManagedScan {
@@ -192,32 +239,38 @@ public static class XdowsModelNativeProbe
         $callerDir = Split-Path -Parent $callerExe
         Push-Location $callerDir
         try {
-            $arguments = @()
-            if (![string]::IsNullOrWhiteSpace($ModeFlag)) {
-                $arguments += $ModeFlag
+            # 重定向的调用器按 BrewTotal NDJSON 通讯，首帧为 ready，按 task_id 取扫描帧。
+            $request = @{
+                task_info = @{ task_id = "consistency-$ModeName"; timeout_ms = 30000 }
+                target = @{ type = 'LOCAL_PATH'; file_path = $Sample.Replace('\', '/') }
+            } | ConvertTo-Json -Compress -Depth 4
+            $frames = @($request, '{"command":"EXIT"}') | & $callerExe --engine $ModeFlag
+            $responses = @($frames | ForEach-Object { $_ | ConvertFrom-Json } |
+                Where-Object { $_.target_info.task_id -eq "consistency-$ModeName" })
+            if ($LASTEXITCODE -ne 0 -or $responses.Count -ne 1) {
+                throw "Invalid $ModeName engine response: $frames"
             }
-            $output = @($Sample, "QUIT") | & $callerExe @arguments 2>&1 | Out-String
-            if ($output -match "(Malware|Suspicious|Clean)\(([0-9]+(?:\.[0-9]+)?)%\)") {
-                $verdictName = $Matches[1]
+            $response = $responses[0]
+            $output = $response | ConvertTo-Json -Depth 6 -Compress
+            if ($response.engine_status.code -eq 'SUCCESS') {
+                $verdictName = switch ($response.scan_result.verdict) {
+                    'Benign' { 'Clean' }
+                    'Suspicious' { 'Suspicious' }
+                    'Malware' { 'Malware' }
+                    default { throw "Invalid $ModeName verdict: $output" }
+                }
                 [pscustomobject]@{
                     Success = $true
                     IsThreat = $verdictName -ne "Clean"
                     VerdictName = $verdictName
-                    Probability = [double]::Parse($Matches[2], [Globalization.CultureInfo]::InvariantCulture)
+                    Probability = [double]$response.scan_result.confidence
                     ExpectedFailure = $false
                     FailureReason = $null
                     Raw = $output.Trim()
                 }
             }
             else {
-                $outputText = [string]$output
-                $isDimMismatch = [regex]::IsMatch($outputText, "模型特征维度不匹配|模型维度不匹配|dimension mismatch|Feature dimension mismatch|维，期望")
-                $isUnsupportedFile = [regex]::IsMatch($outputText, "文件过小|不支持该文件类型|文件不存在|找不到指定文件|NotSupported|FileNotFound|不是有效的PE|不是PE")
-
-                $expectedFailure = $isDimMismatch -or $isUnsupportedFile
-                $failureReason = if ($isDimMismatch) { "ModelDimensionMismatch" }
-                    elseif ($isUnsupportedFile) { "UnsupportedFile" }
-                    else { "Unknown" }
+                $expectedFailure = $Sample -ne $SamplePath -and $response.engine_status.code -eq 'ERR_UNSUPPORTED'
 
                 [pscustomobject]@{
                     Success = $false
@@ -225,8 +278,8 @@ public static class XdowsModelNativeProbe
                     VerdictName = "Unknown"
                     Probability = 0.0
                     ExpectedFailure = $expectedFailure
-                    FailureReason = $failureReason
-                    Raw = $outputText.Trim()
+                    FailureReason = $response.engine_status.code
+                    Raw = $output
                 }
             }
         }
@@ -285,7 +338,6 @@ public static class XdowsModelNativeProbe
 
     $managedResults = foreach ($sample in $managedSamples) {
         foreach ($mode in @(
-            @{ Name = "Standard"; Flag = "-s" },
             @{ Name = "Flash"; Flag = "-f" },
             @{ Name = "Pro"; Flag = "-p" },
             @{ Name = "Adaptive"; Flag = "-a" }
@@ -299,7 +351,7 @@ public static class XdowsModelNativeProbe
                 FailureReason = $result.FailureReason
                 IsThreat = $result.IsThreat
                 VerdictName = $result.VerdictName
-                Probability = [Math]::Round($result.Probability, 4)
+                Probability = $result.Probability
                 Raw = $result.Raw
             }
         }
@@ -312,10 +364,9 @@ public static class XdowsModelNativeProbe
 
     if ($nativeAvailable) {
         $modes = @(
-            @{ Name = "Standard"; NativeMode = 0; Flag = "-s" },
-            @{ Name = "Flash"; NativeMode = 1; Flag = "-f" },
-            @{ Name = "Pro"; NativeMode = 2; Flag = "-p" },
-            @{ Name = "Adaptive"; NativeMode = 3; Flag = "-a" }
+            @{ Name = "Flash"; NativeMode = 0; Flag = "-f" },
+            @{ Name = "Pro"; NativeMode = 1; Flag = "-p" },
+            @{ Name = "Adaptive"; NativeMode = 2; Flag = "-a" }
         )
 
         $nativeResults = foreach ($mode in $modes) {
@@ -373,7 +424,6 @@ public static class XdowsModelNativeProbe
             TotalManagedRuns = $managedResults.Count
             UnexpectedFailures = $unexpectedFailures.Count
             ExpectedFailures = $expectedFailures.Count
-            ModelDimensionMismatches = ($expectedFailures | Where-Object { $_.FailureReason -eq "ModelDimensionMismatch" }).Count
         }
     }
 

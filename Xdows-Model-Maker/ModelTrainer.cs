@@ -24,9 +24,9 @@ public class ModelTrainer
     internal TrainingMetrics? LastTrainingMetrics { get; private set; }
 
     /// <summary>
-    /// train-all 单遍特征提取开关：Standard / Flash 与 Pro 在同一会话训练时，只构建一次 Pro 特征缓存，
-    /// Standard / Flash 直接从 Pro 混合特征向量中切片（见 <see cref="ProBranches"/> 的偏移定义），
-    /// 不再各自整份读取、扫描数据集。单模型训练不启用，保持原有缓存与提取行为。
+    /// train-all 单遍特征提取开关：Flash 与 Pro 在同一会话训练时，只构建一次 Pro 特征缓存，
+    /// Flash 直接从 Pro 混合特征向量中切片（见 <see cref="ProBranches"/> 的偏移定义），
+    /// 避免重复读取、扫描数据集。单模型训练不启用，保持原有缓存与提取行为。
     /// </summary>
     internal void EnableSharedProFeatureSource()
     {
@@ -65,17 +65,14 @@ public class ModelTrainer
             $"新提取 {proResult.ExtractedCount}，有效 {proResult.Entries.Count}，失败 {_sharedProFailedCount}");
     }
 
-    private Dictionary<string, float[]> LoadSharedBranchFeatures(
-        IReadOnlyList<FileData> fileData,
-        FeatureCacheModelType modelType)
+    private Dictionary<string, float[]> LoadSharedFlashFeatures(IReadOnlyList<FileData> fileData)
     {
         EnsureSharedProFeaturesLoaded(fileData);
-        ProBranch branch = modelType == FeatureCacheModelType.Flash ? ProBranch.Flash : ProBranch.Standard;
         var map = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
         foreach (ProFeatureCacheEntry entry in _sharedProEntries!)
-            map[entry.FilePath] = ProBranches.Extract(entry.Features, branch);
+            map[entry.FilePath] = ProBranches.Extract(entry.Features, ProBranch.Flash);
         Console.WriteLine(
-            $"  {modelType} 特征缓存：由 Pro 特征切片派生（{branch}），复用 {map.Count}，失败 {_sharedProFailedCount}");
+            $"  Flash 特征缓存：由 Pro 特征切片派生（Flash），复用 {map.Count}，失败 {_sharedProFailedCount}");
         return map;
     }
 
@@ -133,22 +130,7 @@ public class ModelTrainer
         _proTrainingCancelled = true;
     }
 
-    public ITransformer TrainModel(List<FileData> fileData, string modelPath, string? onnxPath = null)
-    {
-        return TrainCore(fileData, modelPath, onnxPath, flash: false);
-    }
-
-    public ITransformer TrainFlashModel(List<FileData> fileData, string modelPath, string? onnxPath = null)
-    {
-        return TrainCore(fileData, modelPath, onnxPath, flash: true);
-    }
-
-    public ITransformer TrainModel(List<FileData> fileData)
-    {
-        return TrainModel(fileData, _config.ModelPath, _config.OnnxPath);
-    }
-
-    public ITransformer TrainFlashModel(List<FileData> fileData)
+    public ITransformer? TrainFlashModel(List<FileData> fileData)
     {
         return TrainFlashModel(fileData, _config.FlashModelPath, _config.FlashOnnxPath);
     }
@@ -179,7 +161,7 @@ public class ModelTrainer
         ProFeatureCache featureCache;
         if (_sharedProFeaturesEnabled)
         {
-            // train-all：候选文件的有效性完全由 Pro 特征缓存决定，Standard / Flash 使用其切片时
+            // train-all：候选文件的有效性完全由 Pro 特征缓存决定，Flash 使用其切片时
             // 也只在同一批样本上训练；若之前的阶段已经单遍提取过，这里直接复用。
             EnsureSharedProFeaturesLoaded(fileData);
             _activeFeatures = new Dictionary<string, float[]>(StringComparer.OrdinalIgnoreCase);
@@ -476,13 +458,9 @@ public class ModelTrainer
         SaveThresholdManifest(manifest, modelPath, onnxPath);
     }
 
-    /// <summary>
-    /// Standard / Flash 的阈值清单。与 Pro 使用同一套代价目标，保证三种模式的工作点口径一致。
-    /// </summary>
-    private void WriteThresholdManifest(
+    private void WriteFlashThresholdManifest(
         string modelPath,
         string? onnxPath,
-        ModelMode mode,
         CostThresholdSelection costSelection)
     {
         if (!_config.UseCostSensitiveThreshold)
@@ -490,9 +468,9 @@ public class ModelTrainer
 
         var manifest = new ModelThresholdManifest
         {
-            ModelMode = mode.ToString(),
+            ModelMode = nameof(ModelMode.Flash),
             RecommendedThreshold = costSelection.Threshold,
-            SelectionMethod = $"代价敏感（1 误报 = {_config.FalsePositiveCostRatio} 漏报）",
+            SelectionMethod = $"Flash PE 独立校准（FPR 目标 ≤ {_config.FlashTargetFalsePositiveRate:P2}），指标来自外层留出集",
             FalsePositiveCostRatio = _config.FalsePositiveCostRatio,
             FalseNegative = costSelection.Metrics.FalseNegative,
             FalsePositive = costSelection.Metrics.FalsePositive,
@@ -505,7 +483,9 @@ public class ModelTrainer
             GeneratedAt = DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss")
         };
 
-        SaveThresholdManifest(manifest, modelPath, onnxPath);
+        manifest.Save(modelPath);
+        if (!string.IsNullOrWhiteSpace(onnxPath) && ModelThresholdManifest.ResolvePath(onnxPath) != ModelThresholdManifest.ResolvePath(modelPath))
+            manifest.Save(onnxPath);
     }
 
     private static void SaveThresholdManifest(ModelThresholdManifest manifest, string modelPath, string? onnxPath)
@@ -556,26 +536,18 @@ public class ModelTrainer
         return FormatPrediction(fileData, prediction, _config.ProThreshold);
     }
 
-    internal ITransformer TrainCore(List<FileData> fileData, string modelPath, string? onnxPath, bool flash)
+    public ITransformer? TrainFlashModel(List<FileData> fileData, string modelPath, string? onnxPath = null)
     {
         LastTrainingMetrics = null;
-        int expectedFeatureCount = flash ? FlashFileFeatures.FeatureCount : FileFeatures.FeatureCount;
-        string modeLabel = flash ? "Flash " : "";
-
-        Console.WriteLine($"开始训练{modeLabel}模型...");
-
-        FeatureCacheModelType cacheModelType = flash ? FeatureCacheModelType.Flash : FeatureCacheModelType.Standard;
+        const int expectedFeatureCount = FlashFileFeatures.FeatureCount;
+        Console.WriteLine("开始训练 Flash 模型...");
         _activeFeatures = _sharedProFeaturesEnabled
-            ? LoadSharedBranchFeatures(fileData, cacheModelType)
-            : LoadFeaturesWithCache(
-                fileData,
-                cacheModelType,
-                bytes => flash
-                    ? FlashFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray()
-                    : FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray());
+            ? LoadSharedFlashFeatures(fileData)
+            : LoadFeaturesWithCache(fileData, FeatureCacheModelType.Flash,
+                bytes => FlashFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray());
 
         var validData = new List<FileData>(fileData.Count);
-        var validFeatures = new List<float[]>(fileData.Count);
+        var flashRows = new List<FlashBinaryTrainingData>(fileData.Count);
         int emptyFeaturesCount = 0;
         int emptyBlackCount = 0;
         int emptyWhiteCount = 0;
@@ -583,7 +555,7 @@ public class ModelTrainer
 
         foreach (var fd in fileData)
         {
-            // Flash 走持久化缓存：缓存里没有即提取失败。此时 fd.FlashFeatures 是未填充的默认值（66 个 0），
+            // Flash 走持久化缓存：缓存里没有即提取失败。此时 fd.FlashFeatures 是未填充的默认值（全零），
             // 不能当作有效样本，否则提取失败的文件会变成看似合法的全零行。
             float[]? features = TryGetCachedFeature(fd.FilePath, out float[] cachedFeatures)
                 ? cachedFeatures
@@ -608,7 +580,7 @@ public class ModelTrainer
             else
             {
                 validData.Add(fd);
-                validFeatures.Add(features);
+                flashRows.Add(new FlashBinaryTrainingData { Features = features, Label = fd.Label });
             }
         }
 
@@ -621,127 +593,50 @@ public class ModelTrainer
         if (validData.Count == 0)
         {
             Console.WriteLine("错误：没有有效的训练数据！");
-            return null!;
+            return null;
         }
 
         Console.WriteLine($"有效训练数据：{validData.Count} 个");
 
-        IDataView fullDataView;
-        string labelColumnName;
-        List<BinaryTrainingData>? standardRows = null;
-        List<FlashBinaryTrainingData>? flashRows = null;
+        // 按文件路径哈希的确定性分层切分（见 FlashHoldoutSplit）：不依赖 MLContext 的随机状态，
+        // 数据集增长、行序变化或同一会话先训练了别的模型，都不会改变已有文件的归属。
+        FlashHoldoutSplitResult split = FlashHoldoutSplit.Partition(validData, _config.BlackFolder, _config.WhiteFolder);
+        IDataView View(IEnumerable<int> indices) => _mlContext.Data.LoadFromEnumerable(
+            indices.Select(index => flashRows[index]).ToList());
+        IDataView testData = View(split.TestIndices);
+        var parts = FlashPeCalibration.Split(split, flashRows, validData, _config);
+        IDataView trainData = View(parts.Fit);
+        IDataView calibrationData = View(parts.Calibration);
+        Console.WriteLine($"Flash PE 拟合 {parts.Fit.Count}，校准 {parts.Calibration.Count}，跨集重复剔除 {parts.Excluded}");
+        Console.WriteLine(
+            $"Flash 分层切分：训练 {split.TrainIndices.Count}（黑 {split.TrainBlackCount}，白 {split.TrainWhiteCount}），" +
+            $"测试 {split.TestIndices.Count}（黑 {split.TestBlackCount}，白 {split.TestWhiteCount}）");
+        // 保留测试集落盘：评估器用 --holdout 读这份清单，对新模型做不掺训练样本的评估。
+        string holdoutPath = FlashHoldoutSplit.SaveHoldoutList(
+            Path.GetDirectoryName(modelPath) ?? string.Empty,
+            Path.GetFileNameWithoutExtension(modelPath),
+            split.TestIndices.Select(index => validData[index].FilePath));
+        Console.WriteLine($"Flash 保留测试集清单已保存至: {holdoutPath}");
 
-        if (flash)
-        {
-            flashRows = new List<FlashBinaryTrainingData>(validData.Count);
-            for (int i = 0; i < validData.Count; i++)
-            {
-                flashRows.Add(new FlashBinaryTrainingData
-                {
-                    Features = validFeatures[i],
-                    Label = validData[i].Label
-                });
-            }
-            fullDataView = _mlContext.Data.LoadFromEnumerable(flashRows);
-            labelColumnName = nameof(FlashBinaryTrainingData.Label);
-        }
-        else
-        {
-            standardRows = new List<BinaryTrainingData>(validData.Count);
-            for (int i = 0; i < validData.Count; i++)
-            {
-                standardRows.Add(new BinaryTrainingData
-                {
-                    Features = validFeatures[i],
-                    Label = validData[i].Label
-                });
-            }
-            fullDataView = _mlContext.Data.LoadFromEnumerable(standardRows);
-            labelColumnName = nameof(BinaryTrainingData.Label);
-        }
-
-        IDataView trainData;
-        IDataView testData;
-        if (flash)
-        {
-            // 按文件路径哈希的确定性分层切分（见 FlashHoldoutSplit）：不依赖 MLContext 的随机状态，
-            // 数据集增长、行序变化或同一会话先训练了别的模型，都不会改变已有文件的归属。
-            FlashHoldoutSplitResult split = FlashHoldoutSplit.Partition(validData, _config.BlackFolder, _config.WhiteFolder);
-            trainData = _mlContext.Data.LoadFromEnumerable(split.TrainIndices.Select(index => flashRows![index]).ToList());
-            testData = _mlContext.Data.LoadFromEnumerable(split.TestIndices.Select(index => flashRows![index]).ToList());
-            Console.WriteLine(
-                $"Flash 分层切分：训练 {split.TrainIndices.Count}（黑 {split.TrainBlackCount}，白 {split.TrainWhiteCount}），" +
-                $"测试 {split.TestIndices.Count}（黑 {split.TestBlackCount}，白 {split.TestWhiteCount}）");
-            // 保留测试集落盘：评估器用 --holdout 读这份清单，对新模型做不掺训练样本的评估。
-            string holdoutPath = FlashHoldoutSplit.SaveHoldoutList(
-                Path.GetDirectoryName(modelPath) ?? string.Empty,
-                Path.GetFileNameWithoutExtension(modelPath),
-                split.TestIndices.Select(index => validData[index].FilePath));
-            Console.WriteLine($"Flash 保留测试集清单已保存至: {holdoutPath}");
-        }
-        else
-        {
-            var split = StandardTrainingPolicy.CreateStratifiedHoldout(
-                standardRows!,
-                testFraction: 0.2,
-                _config.RandomSeed ?? 43846);
-            trainData = _mlContext.Data.LoadFromEnumerable(split.Train);
-            testData = _mlContext.Data.LoadFromEnumerable(split.Test);
-            Console.WriteLine($"Standard 分层切分：训练 {split.Train.Count}，测试 {split.Test.Count}");
-        }
-
-        var pipeline = flash ? BuildFlashPipeline(labelColumnName) : BuildPipeline(labelColumnName);
-
-        Console.WriteLine($"正在训练{modeLabel}LightGBM 模型...");
+        const string labelColumnName = nameof(FlashBinaryTrainingData.Label);
+        var pipeline = BuildFlashPipeline(labelColumnName);
+        Console.WriteLine("正在训练 Flash LightGBM 模型...");
         var fitStopwatch = Stopwatch.StartNew();
-        var evaluationModel = pipeline.Fit(trainData);
+        var model = pipeline.Fit(trainData);
         fitStopwatch.Stop();
-        Console.WriteLine($"{modeLabel}LightGBM 训练完成，耗时 {fitStopwatch.Elapsed.TotalSeconds:F1}s。");
+        Console.WriteLine($"Flash LightGBM 训练完成，耗时 {fitStopwatch.Elapsed.TotalSeconds:F1}s。");
 
-        Console.WriteLine($"正在评估{modeLabel}模型...");
-        double threshold = flash ? _config.FlashThreshold : _config.StandardThreshold;
-        CostThresholdSelection costSelection = EvaluateModel(
-            evaluationModel,
-            testData,
-            labelColumnName,
-            threshold,
-            flash ? null : _config.StandardTargetFalsePositiveRate);
-
-        ITransformer model = evaluationModel;
-        if (!flash)
-        {
-            Console.WriteLine("正在使用全部有效样本重训最终 Standard 模型...");
-            fitStopwatch.Restart();
-            model = pipeline.Fit(fullDataView);
-            fitStopwatch.Stop();
-            Console.WriteLine($"Standard 全量重训完成，耗时 {fitStopwatch.Elapsed.TotalSeconds:F1}s。");
-        }
-
-        Console.WriteLine($"正在保存{modeLabel}ML.NET 模型到：{modelPath}");
-        _mlContext.Model.Save(model, fullDataView.Schema, modelPath);
-        Console.WriteLine($"{modeLabel}ML.NET 模型保存成功!");
-
+        CostThresholdSelection costSelection = EvaluateFlashModel(
+            model, testData, labelColumnName, _config.FlashThreshold, calibrationData);
+        Console.WriteLine($"正在保存 Flash ML.NET 模型到：{modelPath}");
+        _mlContext.Model.Save(model, trainData.Schema, modelPath);
         if (!string.IsNullOrEmpty(onnxPath))
         {
-            Console.WriteLine($"正在导出{modeLabel}ONNX 模型到：{onnxPath}");
-            try
-            {
-                ExportToOnnx(model, fullDataView, onnxPath);
-                Console.WriteLine($"{modeLabel}ONNX 模型导出成功!");
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"{modeLabel}ONNX 导出失败：{ex.Message}");
-                Console.WriteLine("注意：并非所有 ML.NET 模型都支持导出为 ONNX 格式。");
-            }
+            Console.WriteLine($"正在导出 Flash ONNX 模型到：{onnxPath}");
+            ExportToOnnx(model, trainData, onnxPath);
         }
 
-        WriteThresholdManifest(
-            modelPath,
-            onnxPath,
-            flash ? ModelMode.Flash : ModelMode.Standard,
-            costSelection);
-
+        WriteFlashThresholdManifest(modelPath, onnxPath, costSelection);
         return model;
     }
 
@@ -749,35 +644,6 @@ public class ModelTrainer
     {
         using var stream = File.Create(onnxPath);
         _mlContext.Model.ConvertToOnnx(model, dataView, stream);
-    }
-
-    private IEstimator<ITransformer> BuildPipeline(string labelColumnName)
-    {
-        var options = new Microsoft.ML.Trainers.LightGbm.LightGbmBinaryTrainer.Options
-        {
-            LabelColumnName = labelColumnName,
-            FeatureColumnName = "Features",
-            LearningRate = _config.LearningRate,
-            NumberOfLeaves = _config.NumberOfLeaves,
-            MinimumExampleCountPerLeaf = _config.MinimumExampleCountPerLeaf,
-            NumberOfIterations = _config.NumberOfIterations,
-            NumberOfThreads = TrainingHardware.ResolveTrainingThreadCount(_config.TrainingThreadCount),
-            ForceColumnWise = _config.ForceColumnWiseHistogram,
-            WeightOfPositiveExamples = _config.ResolveWeightOfPositiveExamples(),
-            Deterministic = true,
-            Seed = _config.RandomSeed,
-            Booster = new Microsoft.ML.Trainers.LightGbm.GradientBooster.Options
-            {
-                L1Regularization = _config.StandardL1Regularization,
-                L2Regularization = _config.StandardL2Regularization,
-                MaximumTreeDepth = _config.StandardMaximumTreeDepth,
-                FeatureFraction = _config.StandardFeatureFraction,
-                SubsampleFraction = _config.StandardSubsampleFraction,
-                SubsampleFrequency = 1
-            }
-        };
-
-        return _mlContext.BinaryClassification.Trainers.LightGbm(options);
     }
 
     private IEstimator<ITransformer> BuildFlashPipeline(string labelColumnName)
@@ -806,12 +672,12 @@ public class ModelTrainer
         return _mlContext.BinaryClassification.Trainers.LightGbm(options);
     }
 
-    private CostThresholdSelection EvaluateModel(
+    private CostThresholdSelection EvaluateFlashModel(
         ITransformer model,
         IDataView testData,
         string labelColumnName,
         double threshold,
-        double? maximumFalsePositiveRate = null)
+        IDataView calibrationData)
     {
         var predictions = model.Transform(testData);
 
@@ -833,36 +699,16 @@ public class ModelTrainer
         Console.WriteLine($"TP: {thresholdMetrics.TruePositive}, FN: {thresholdMetrics.FalseNegative}");
         Console.WriteLine($"FP: {thresholdMetrics.FalsePositive}, TN: {thresholdMetrics.TrueNegative}");
 
-        if (maximumFalsePositiveRate.HasValue)
-        {
-            var constrained = StandardTrainingPolicy.FindThresholdAtMaximumFalsePositiveRate(
-                sweep,
-                maximumFalsePositiveRate.Value);
-            Console.WriteLine($"低误报校准（FPR <= {maximumFalsePositiveRate.Value:P2}）:");
-            Console.WriteLine($"推荐阈值: {constrained.Threshold:F1}%");
-            Console.WriteLine($"检出率 (TPR): {constrained.Metrics.TruePositiveRate:P4}");
-            Console.WriteLine($"误报率 (FPR): {constrained.Metrics.FalsePositiveRate:P4}");
-        }
-
-        CostThresholdSelection costSelection = CostSensitiveThreshold.FindMinimumCostThreshold(
-            sweep,
-            _config.FalsePositiveCostRatio);
-        LastTrainingMetrics = new TrainingMetrics(
-            metrics.AreaUnderRocCurve,
-            costSelection.Metrics.TruePositiveRate,
-            costSelection.Metrics.FalsePositiveRate,
-            costSelection.Threshold,
-            costSelection.Cost);
-        Console.WriteLine($"代价敏感校准（1 误报 = {_config.FalsePositiveCostRatio} 漏报）:");
-        Console.WriteLine($"推荐阈值: {costSelection.Threshold:F2}%");
-        Console.WriteLine($"检出率 (TPR): {costSelection.Metrics.TruePositiveRate:P4}");
-        Console.WriteLine($"误报率 (FPR): {costSelection.Metrics.FalsePositiveRate:P4}");
-        Console.WriteLine($"FN: {costSelection.Metrics.FalseNegative}, FP: {costSelection.Metrics.FalsePositive}");
-        Console.WriteLine(
-            $"加权代价: {costSelection.Cost:F1}（固定阈值 {threshold:F2}% 为 " +
-            $"{CostSensitiveThreshold.ComputeCost(thresholdMetrics, _config.FalsePositiveCostRatio):F1}）");
-
-        return costSelection;
+        var calibration = _mlContext.Data.CreateEnumerable<ThresholdEvaluationRow>(
+            model.Transform(calibrationData), reuseRowObject: false).ToList();
+        double selected = FlashPeCalibration.SelectThreshold(calibration, _config);
+        var measured = sweep.Compute(selected);
+        double cost = CostSensitiveThreshold.ComputeCost(measured, _config.FalsePositiveCostRatio);
+        LastTrainingMetrics = new TrainingMetrics(metrics.AreaUnderRocCurve, measured.TruePositiveRate,
+            measured.FalsePositiveRate, selected, cost);
+        Console.WriteLine($"Flash PE 独立校准阈值 {selected:F5}%，留出集 TPR {measured.TruePositiveRate:P4}，" +
+            $"FPR {measured.FalsePositiveRate:P4}，FN {measured.FalseNegative}，FP {measured.FalsePositive}");
+        return new CostThresholdSelection(selected, measured, cost);
     }
 
     internal static ThresholdMetrics ComputeThresholdMetrics(List<ThresholdEvaluationRow> rows, double threshold)
@@ -923,26 +769,12 @@ public class ModelTrainer
         return (bestThreshold, bestMetrics ?? sweep.Compute(bestThreshold));
     }
 
-    public string Predict(ITransformer model, FileData fileData)
-    {
-        var predictionEngine = _mlContext.Model.CreatePredictionEngine<BinaryTrainingData, BinaryModelPrediction>(model);
-        float[] features = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
-            ? cachedFeatures
-            : FeatureExtractor.ExtractFromBytes(File.ReadAllBytes(fileData.FilePath)).ToFloatArray();
-        var prediction = predictionEngine.Predict(new BinaryTrainingData
-        {
-            Features = features,
-            Label = fileData.Label
-        });
-        return FormatPrediction(fileData, prediction, _config.StandardThreshold);
-    }
-
     public string PredictFlash(ITransformer model, FileData fileData)
     {
-        var predictionEngine = _mlContext.Model.CreatePredictionEngine<FlashBinaryTrainingData, BinaryModelPrediction>(model);
-        float[] flashFeatures = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures)
+        using var predictionEngine = _mlContext.Model.CreatePredictionEngine<FlashBinaryTrainingData, BinaryModelPrediction>(model);
+        float[] flashFeatures = TryGetCachedFeature(fileData.FilePath, out float[] cachedFeatures) && cachedFeatures.Length == FlashFileFeatures.FeatureCount
             ? cachedFeatures
-            : FlashFeatureExtractor.ExtractFromBytes(File.ReadAllBytes(fileData.FilePath)).ToFloatArray();
+            : FlashFeatureExtractor.ExtractFeatures(fileData.FilePath).ToFloatArray();
         var prediction = predictionEngine.Predict(new FlashBinaryTrainingData
         {
             Features = flashFeatures,
@@ -974,14 +806,6 @@ public class ModelTrainer
             fileData.FilePath, fileData.Label, thresholdedLabel,
             prediction.Probability, prediction.Score, threshold);
     }
-}
-
-public class BinaryTrainingData
-{
-    [VectorType(FileFeatures.FeatureCount)]
-    public float[] Features { get; set; } = Array.Empty<float>();
-
-    public bool Label { get; set; }
 }
 
 public class ThresholdEvaluationRow
@@ -1070,12 +894,14 @@ internal static class FlashHoldoutSplit
     public const string HoldoutDirectoryName = "holdout";
     public const string HoldoutFileSuffix = ".holdout.txt";
 
-    public static bool IsHoldout(string classRoot, string filePath)
+    public static bool IsHoldout(string classRoot, string filePath) => Bucket(classRoot, filePath) < TestFraction;
+
+    internal static double Bucket(string classRoot, string filePath)
     {
         ulong key = BinaryPrimitives.ReadUInt64LittleEndian(
             SHA256.HashData(Encoding.UTF8.GetBytes(ResolveRelativePath(classRoot, filePath))));
         // 取高 53 位映射到 [0, 1)：double 能精确表示，键落在比例边界附近时归属也不会受舍入影响。
-        return (key >> 11) * (1.0 / (1UL << 53)) < TestFraction;
+        return (key >> 11) * (1.0 / (1UL << 53));
     }
 
     public static FlashHoldoutSplitResult Partition(

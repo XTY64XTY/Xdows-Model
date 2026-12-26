@@ -8,14 +8,14 @@ namespace Xdows_Model_ArchitectureTests;
 /// <summary>
 /// Native DLL 的扫描结果留档与比对（入口 --check-native-parity）。
 /// 原生侧的优化（块熵查表、分区读取的尾部窗口）不得改变任何一位结果：先用改动前的 DLL 对固定样本
-/// （Standard / Flash / Pro / Adaptive 四种模式）扫描并留档，再用改动后的 DLL 扫描同一批文件，要求
+/// （Flash / Pro / Adaptive 三种模式）扫描并留档，再用改动后的 DLL 扫描同一批文件，要求
 /// 状态、判定、威胁标志与概率逐位一致；同时报告 Managed 与 Native 的概率差（容差 0 即要求逐位一致）。
 /// 两份 DLL 分两次运行、各在自己的进程里加载，各自目录下的 onnxruntime.dll 不会混用。
 /// </summary>
 internal static class NativeParityTests
 {
     private const long LargeFileBytes = 10L * 1024 * 1024;
-    private static readonly string[] ModeNames = ["Standard", "Flash", "Pro", "Adaptive"];
+    private static readonly string[] ModeNames = Enum.GetNames<ModelMode>();
 
     private sealed record NativeScan(
         string Path, long Size, string Group, int Mode, int Status, int Verdict, int IsThreat,
@@ -76,12 +76,14 @@ internal static class NativeParityTests
             Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(dumpPath))!);
             File.WriteAllLines(dumpPath, scans.Select(Format));
             PrintTiming(scans, null);
-            Console.WriteLine($"NATIVE DUMP: {scans.Count} 条扫描结果已写入 {dumpPath}（{files.Count} 个文件 × 4 种模式）。");
+            Console.WriteLine($"NATIVE DUMP: {scans.Count} 条扫描结果已写入 {dumpPath}（{files.Count} 个文件 × {ModeNames.Length} 种模式）。");
             return;
         }
 
         List<NativeScan> baseline = ReadDump(dumpPath);
-        files = baseline.Where(scan => scan.Mode == 0)
+        if (baseline.Count == 0 || baseline.Any(scan => !Enum.IsDefined((ModelMode)scan.Mode)))
+            throw new InvalidDataException("留档为空或包含旧模式编号，请使用当前版本重新采集。");
+        files = baseline.Where(scan => scan.Mode == (int)ModelMode.Flash)
             .Select(scan => (scan.Path, scan.Size, scan.Group))
             .ToList();
         List<NativeScan> current = ScanNatively(nativeDirectory, modelDirectory, files);
@@ -115,7 +117,7 @@ internal static class NativeParityTests
         List<(string Status, int Verdict, float Probability)> managed = ScanManaged(modelDirectory, files);
         Console.WriteLine("  MANAGED vs NATIVE（容差 0：概率逐位一致才算相等）");
         CompareWithManaged("留档 DLL", baseline, managed);
-        CompareWithManaged("当前 DLL", current, managed);
+        CompareWithManaged("当前 DLL", current, managed, enforceParity: true);
 
         if (baseline.Count != current.Count || mismatchCount > 0)
         {
@@ -149,7 +151,8 @@ internal static class NativeParityTests
 
             var scans = new List<NativeScan>(files.Count * ModeNames.Length);
             for (int mode = 0; mode < ModeNames.Length; mode++)
-            {                int initStatus = initialize(modelDirectory, mode, out IntPtr session);
+            {
+                int initStatus = initialize(modelDirectory, mode, out IntPtr session);
                 if (initStatus != 0 || session == IntPtr.Zero)
                     throw new InvalidOperationException($"Native 初始化失败：模式 {ModeNames[mode]}，状态 {initStatus}。");
 
@@ -201,7 +204,7 @@ internal static class NativeParityTests
         return Marshal.GetDelegateForFunctionPointer<T>(NativeLibrary.GetExport(library, name));
     }
 
-    // 与 Invoke-NativeConsistency.ps1 相同的 Managed 入口：Standard / Flash / Pro 显式模型路径，Adaptive 走 ModelInvoker.ScanFile。
+    // 与 Invoke-NativeConsistency.ps1 相同的 Managed 入口：Flash / Pro 显式模型路径，Adaptive 走 ModelInvoker.ScanFile。
     private static List<(string Status, int Verdict, float Probability)> ScanManaged(
         string modelDirectory, List<(string Path, long Size, string Group)> files)
     {
@@ -210,20 +213,20 @@ internal static class NativeParityTests
         {
             try
             {
-                if (mode == 3)
-                    ModelInvoker.InitializeAdaptive();
+                if (mode == (int)ModelMode.Adaptive)
+                    ModelInvoker.InitializeAdaptive(modelDirectory);
                 try
                 {
                     foreach ((string path, long _, string _) in files)
                     {
                         try
                         {
-                            (ScanVerdict verdict, float probability) = mode switch
+                            (ScanVerdict verdict, float probability) = (ModelMode)mode switch
                             {
-                                0 => ModelInvoker.ScanFile(path, Path.Combine(modelDirectory, "Xdows-Model.onnx")),
-                                1 => ModelInvoker.ScanFileFlash(path, Path.Combine(modelDirectory, "Xdows-Model-Flash.onnx")),
-                                2 => ModelInvoker.ScanFilePro(path, Path.Combine(modelDirectory, "Xdows-Model-Pro.onnx")),
-                                _ => ModelInvoker.ScanFile(path)
+                                ModelMode.Flash => ModelInvoker.ScanFileFlash(path, Path.Combine(modelDirectory, ModelLayout.FlashFileName)),
+                                ModelMode.Pro => ModelInvoker.ScanFilePro(path, Path.Combine(modelDirectory, ModelLayout.ProFusionFileName)),
+                                ModelMode.Adaptive => ModelInvoker.ScanFile(path),
+                                _ => throw new ArgumentOutOfRangeException(nameof(mode))
                             };
                             results.Add(("ok", (int)verdict, probability));
                         }
@@ -243,7 +246,7 @@ internal static class NativeParityTests
                 }
                 finally
                 {
-                    if (mode == 3)
+                    if (mode == (int)ModelMode.Adaptive)
                         ModelInvoker.UnloadModel();
                 }
             }
@@ -258,7 +261,7 @@ internal static class NativeParityTests
     }
 
     // Native 的失败状态与 Managed 的异常一一对应：3 = 不支持该文件（NotSupportedException），2 = 文件不存在。
-    private static void CompareWithManaged(string name, List<NativeScan> native, List<(string Status, int Verdict, float Probability)> managed)
+    private static void CompareWithManaged(string name, List<NativeScan> native, List<(string Status, int Verdict, float Probability)> managed, bool enforceParity = false)
     {
         int bitEqual = 0, verdictMismatch = 0, statusMismatch = 0, compared = 0;
         double maxDelta = 0;
@@ -304,6 +307,8 @@ internal static class NativeParityTests
             $"判定不一致 {verdictMismatch} 条，失败状态不一致 {statusMismatch} 条。");
         foreach (string example in examples)
             Console.WriteLine("      " + example);
+        if (enforceParity && (native.Count != managed.Count || statusMismatch != 0 || verdictMismatch != 0 || maxDelta > 0.0001))
+            throw new InvalidOperationException("当前 DLL 与托管扫描结果不一致。");
     }
 
     private static string Format(NativeScan scan)

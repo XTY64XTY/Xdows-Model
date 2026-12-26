@@ -30,7 +30,7 @@ internal static class TrainingUi
     private static int _frameHeight;
     private static long _lastRenderTick;
 
-    private static readonly string[] ModelNames = { "Flash", "Standard", "Pro" };
+    private static readonly string[] ModelNames = { "Flash", "Pro" };
     private static readonly Dictionary<string, ModelStageState> StageStates = new();
     internal static readonly List<string> LogLines = new();
     private static string _currentStage = "准备中…";
@@ -759,7 +759,8 @@ internal static class TrainingUi
     private static string ProgressLine(string label, int done, int total, int width, string color)
     {
         double ratio = total > 0 ? (double)done / total : 0;
-        string counts = $"{done}/{total} {ratio * 100:F0}%";
+        string percent = $"{ratio * 100:F0}".PadLeft(3);
+        string counts = $"{done}/{total} {percent}%";
         int barWidth = Math.Max(4, width - VisibleLength(label) - counts.Length - 7);
         string bar = BuildBar(ratio, barWidth, color);
         string line = $" {Soft}{label}{Reset} [{bar}] {Plain}{counts}{Reset}";

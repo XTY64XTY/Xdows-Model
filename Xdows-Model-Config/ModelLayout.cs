@@ -8,7 +8,6 @@ namespace Xdows_Model_Config;
 /// </summary>
 public static class ModelLayout
 {
-    public const string StandardFileName = "Xdows-Model.onnx";
     public const string FlashFileName = "Xdows-Model-Flash.onnx";
 
     /// <summary>Pro 融合模型文件名；分支模型名与模型清单名都由它推导。</summary>
@@ -18,12 +17,12 @@ public static class ModelLayout
     public const string ModelDirectoryName = "Models";
 
     /// <summary>
-    /// 推理端必须齐备的模型文件：融合模型 + 各分支模型 + Pro 模型清单。
+    /// 推理端必须齐备的模型文件：Flash + Pro 融合模型 + 各分支模型 + Pro 模型清单。
     /// 不含 <c>*.threshold.json</c>：它缺失时推理端回退到固定阈值，属于降级而非不可用。
     /// </summary>
     public static IReadOnlyList<string> RequiredFileNames { get; } = BuildRequiredFileNames();
 
-    /// <summary>把模型文件名解析成相对程序集目录的标准相对路径，例如 <c>Models\Xdows-Model.onnx</c>。</summary>
+    /// <summary>把模型文件名解析成相对程序集目录的标准相对路径，例如 <c>Models\Xdows-Model-Flash.onnx</c>。</summary>
     public static string RelativePath(string fileName)
     {
         ArgumentException.ThrowIfNullOrWhiteSpace(fileName);
@@ -57,7 +56,7 @@ public static class ModelLayout
 
     private static string[] BuildRequiredFileNames()
     {
-        var names = new List<string> { StandardFileName, FlashFileName, ProFusionFileName };
+        var names = new List<string> { FlashFileName, ProFusionFileName };
         foreach (ProBranch branch in ProBranches.All)
             names.Add(ProBranches.FileNameFor(branch, ProFusionFileName));
         names.Add(ProModelManifest.FileNameFor(ProFusionFileName));

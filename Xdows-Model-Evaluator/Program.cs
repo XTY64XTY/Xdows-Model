@@ -9,7 +9,16 @@ internal static class Program
 {
     private static int Main(string[] args)
     {
-        var options = EvaluationOptions.Parse(args);
+        EvaluationOptions options;
+        try
+        {
+            options = EvaluationOptions.Parse(args);
+        }
+        catch (ArgumentException ex)
+        {
+            Console.Error.WriteLine($"参数错误：{ex.Message}");
+            return 1;
+        }
         if (options.ShowHelp)
         {
             PrintUsage();
@@ -206,9 +215,6 @@ internal static class Program
     {
         switch (mode)
         {
-            case "standard":
-                ModelInvoker.Initialize(options.StandardModelPath);
-                break;
             case "flash":
                 ModelInvoker.InitializeFlash(options.FlashModelPath);
                 break;
@@ -369,7 +375,7 @@ internal static class Program
         Console.WriteLine("  Xdows-Model-Evaluator --mode all --limit 700 --csv hard-cases.csv");
         Console.WriteLine();
         Console.WriteLine("选项:");
-        Console.WriteLine("  --mode <all|standard|flash|pro|adaptive>    默认 all");
+        Console.WriteLine("  --mode <all|flash|pro|adaptive>    默认 all");
         Console.WriteLine("  --black <folder>                  黑样本目录，默认 TrainingConfig.BlackFolder");
         Console.WriteLine("  --white <folder>                  白样本目录，默认 TrainingConfig.WhiteFolder");
         Console.WriteLine("  --limit <n>                       每类抽样数量，默认全量");
@@ -379,7 +385,6 @@ internal static class Program
         Console.WriteLine("  --csv-all                         与 --csv 搭配：导出全部样本的逐文件概率");
         Console.WriteLine("  --latency                         输出每样本延迟百分位（按文件大小分桶）；支持 --mode flash（提取/推理两阶段）与 --mode adaptive（Flash/升级续读/Pro 提取/推理四阶段）");
         Console.WriteLine("  --jobs <n>                        评估并行线程数，默认 1；--latency 下强制串行");
-        Console.WriteLine("  --standard-model <path>           Standard ONNX 路径");
         Console.WriteLine("  --flash-model <path>              Flash ONNX 路径");
         Console.WriteLine("  --pro-model <path>                Pro ONNX 路径");
         Console.WriteLine("  --adaptive-model <dir>            Adaptive 模型目录（内含 Flash/Pro 模型）");
@@ -521,7 +526,7 @@ internal readonly record struct LatencySample(
 }
 
 /// <summary>
-/// 仅在 --latency 下使用：通过 <see cref="ModelInvoker.ScanPhaseObserver"/>（Flash/Standard/Pro）或
+/// 仅在 --latency 下使用：通过 <see cref="ModelInvoker.ScanPhaseObserver"/>（Flash/Pro）或
 /// <see cref="ModelInvoker.AdaptiveScanPhaseObserver"/>（Adaptive）记录每个样本各阶段耗时，并按文件大小分桶。
 /// 前 <see cref="WarmUp"/> 个样本只用于预热，不计入统计。仅支持串行扫描。
 /// </summary>
@@ -600,15 +605,15 @@ internal sealed class LatencyCollector
 
 internal sealed class EvaluationOptions
 {
+    private static readonly string[] AllModes = ["flash", "pro", "adaptive"];
     public bool ShowHelp { get; private init; }
-    public IReadOnlyList<string> Modes { get; private init; } = ["standard", "flash", "pro", "adaptive"];
+    public IReadOnlyList<string> Modes { get; private init; } = AllModes;
     public string? BlackFolder { get; private init; }
     public string? WhiteFolder { get; private init; }
     public int? LimitPerClass { get; private init; }
     public int Seed { get; private init; } = 42;
     public string? CsvPath { get; private init; }
     public string? HoldoutListPath { get; private init; }
-    public string? StandardModelPath { get; private init; }
     public string? FlashModelPath { get; private init; }
     public string? ProModelPath { get; private init; }
     public string? AdaptiveModelDirectory { get; private init; }
@@ -632,7 +637,10 @@ internal sealed class EvaluationOptions
             if (!arg.StartsWith("--", StringComparison.Ordinal))
                 continue;
 
-            string key = arg[2..];
+            string key = arg[2..].ToLowerInvariant();
+            if (key is not ("mode" or "black" or "white" or "limit" or "seed" or "csv" or "holdout" or
+                "flash-model" or "pro-model" or "adaptive-model" or "fixed-threshold" or "latency" or "csv-all" or "jobs"))
+                throw new ArgumentException($"未知选项: {arg}");
             string? value = i + 1 < args.Length && !args[i + 1].StartsWith("--", StringComparison.Ordinal)
                 ? args[++i]
                 : null;
@@ -640,8 +648,10 @@ internal sealed class EvaluationOptions
         }
 
         string mode = Get(options, "mode") ?? "all";
+        if (!mode.Equals("all", StringComparison.OrdinalIgnoreCase) && !AllModes.Contains(mode, StringComparer.OrdinalIgnoreCase))
+            throw new ArgumentException($"未知模式: {mode}，请使用 all、flash、pro 或 adaptive。");
         IReadOnlyList<string> modes = mode.Equals("all", StringComparison.OrdinalIgnoreCase)
-            ? ["standard", "flash", "pro", "adaptive"]
+            ? AllModes
             : [mode.ToLowerInvariant()];
 
         return new EvaluationOptions
@@ -653,7 +663,6 @@ internal sealed class EvaluationOptions
             Seed = int.TryParse(Get(options, "seed"), out int seed) ? seed : 42,
             CsvPath = Get(options, "csv"),
             HoldoutListPath = Get(options, "holdout"),
-            StandardModelPath = Get(options, "standard-model"),
             FlashModelPath = Get(options, "flash-model"),
             ProModelPath = Get(options, "pro-model"),
             AdaptiveModelDirectory = Get(options, "adaptive-model"),

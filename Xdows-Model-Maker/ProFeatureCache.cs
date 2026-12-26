@@ -53,7 +53,7 @@ internal sealed class ProFeatureCache
                 {
                     byte[] bytes = File.ReadAllBytes(fd.FilePath);
                     features = ProHybridFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
-                    // 加载阶段没算过内容哈希（例如 Standard 模式加载后改训 Pro）时补算一次，
+                    // 加载阶段没算过内容哈希（例如 Flash 模式加载后改训 Pro）时补算一次，
                     // 数据已经读进内存，不需要额外的磁盘 IO。
                     contentHash ??= Convert.ToHexString(SHA256.HashData(bytes));
                 }

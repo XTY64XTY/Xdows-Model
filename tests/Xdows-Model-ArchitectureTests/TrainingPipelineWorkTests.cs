@@ -63,11 +63,12 @@ internal static class TrainingPipelineWorkTests
         var data = new List<FileData>();
         for (int index = 0; index < 20; index++)
         {
-            string blackTarget = Path.Combine(blackFolder, $"b-{index:D3}-{candidates[index].Name}");
+            // 只用固定的相对文件名切分，避免不同系统的文件名使独立校准集缺少某一类。
+            string blackTarget = Path.Combine(blackFolder, $"black-{index:D3}.dll");
             File.Copy(candidates[index].Path, blackTarget);
             data.Add(new FileData { FilePath = blackTarget, Label = true });
 
-            string whiteTarget = Path.Combine(whiteFolder, $"w-{index:D3}-{candidates[index + 20].Name}");
+            string whiteTarget = Path.Combine(whiteFolder, $"white-{index:D3}.exe");
             File.Copy(candidates[index + 20].Path, whiteTarget);
             data.Add(new FileData { FilePath = whiteTarget, Label = false });
         }
@@ -77,16 +78,10 @@ internal static class TrainingPipelineWorkTests
             BlackFolder = blackFolder,
             WhiteFolder = whiteFolder,
             FeatureCacheFolder = featureFolder,
-            ModelPath = Path.Combine(outputDirectory, "Xdows-Model.zip"),
-            OnnxPath = Path.Combine(outputDirectory, "Xdows-Model.onnx"),
             FlashModelPath = Path.Combine(outputDirectory, "Xdows-Model-Flash.zip"),
             FlashOnnxPath = Path.Combine(outputDirectory, "Xdows-Model-Flash.onnx"),
             ProModelPath = Path.Combine(outputDirectory, "Xdows-Model-Pro.zip"),
             ProOnnxPath = Path.Combine(outputDirectory, "Xdows-Model-Pro.onnx"),
-            NumberOfIterations = 4,
-            NumberOfLeaves = 7,
-            MinimumExampleCountPerLeaf = 3,
-            StandardMaximumTreeDepth = 4,
             FlashNumberOfIterations = 4,
             FlashNumberOfLeaves = 7,
             FlashMinimumExampleCountPerLeaf = 3,
@@ -104,7 +99,6 @@ internal static class TrainingPipelineWorkTests
     internal static List<string> TrainSequential(PipelineWorkingSet workingSet)
     {
         var trainer = new ModelTrainer(workingSet.Config);
-        trainer.TrainModel(workingSet.Data);
         trainer.TrainFlashModel(workingSet.Data);
         trainer.TrainProModel(workingSet.Data);
         return HashOnnxArtifacts(workingSet.OutputDirectory);
@@ -170,8 +164,7 @@ internal static class TrainingPipelineWorkTests
             {
                 log = CaptureConsole(() =>
                 {
-                    if (trainer.TrainModel(workingSet.Data) == null ||
-                        trainer.TrainFlashModel(workingSet.Data) == null ||
+                    if (trainer.TrainFlashModel(workingSet.Data) == null ||
                         trainer.TrainProModel(workingSet.Data) == null)
                     {
                         throw new InvalidOperationException("train-all 单遍训练没有产出全部模型。");
@@ -186,18 +179,16 @@ internal static class TrainingPipelineWorkTests
 
             if (CountOccurrences(log, "Pro 特征缓存（单遍提取）") != 1)
                 throw new InvalidOperationException("单遍特征提取没有恰好执行一次 Pro 特征缓存构建。");
-            if (!log.Contains("Standard 特征缓存：由 Pro 特征切片派生（Standard）", StringComparison.Ordinal) ||
-                !log.Contains("Flash 特征缓存：由 Pro 特征切片派生（Flash）", StringComparison.Ordinal))
+            if (!log.Contains("Flash 特征缓存：由 Pro 特征切片派生（Flash）", StringComparison.Ordinal))
             {
-                throw new InvalidOperationException("Standard / Flash 没有从 Pro 特征切片派生。");
+                throw new InvalidOperationException("Flash 没有从 Pro 特征切片派生。");
             }
 
             if (!Directory.Exists(Path.Combine(workingSet.FeatureFolder, "data", "Pro")))
                 throw new InvalidOperationException("单遍特征提取后缺少 Pro 特征缓存。");
-            if (Directory.Exists(Path.Combine(workingSet.FeatureFolder, "data", "Standard")) ||
-                Directory.Exists(Path.Combine(workingSet.FeatureFolder, "data", "Flash")))
+            if (Directory.Exists(Path.Combine(workingSet.FeatureFolder, "data", "Flash")))
             {
-                throw new InvalidOperationException("train-all 单遍特征提取仍然写了 Standard / Flash 独立缓存。");
+                throw new InvalidOperationException("train-all 单遍特征提取仍然写了 Flash 独立缓存。");
             }
 
             List<string> actualLines = HashOnnxArtifacts(workingSet.OutputDirectory);
@@ -296,8 +287,13 @@ internal static class TrainingPipelineWorkTests
         IDataView refitTrainView = refitContext.Data.LoadFromEnumerable(oofRows);
         RestoreHostRandom(refitContext, fusionRandomState);
         var refitPipeline = refitContext.BinaryClassification.Trainers.SdcaLogisticRegression(
-            labelColumnName: nameof(ProFusionTrainingData.Label),
-            featureColumnName: nameof(ProFusionTrainingData.Features));
+            new Microsoft.ML.Trainers.SdcaLogisticRegressionBinaryTrainer.Options
+            {
+                LabelColumnName = nameof(ProFusionTrainingData.Label),
+                FeatureColumnName = nameof(ProFusionTrainingData.Features),
+                // 单线程训练也要约束融合层，避免 SDCA 并行更新顺序改变输出。
+                NumberOfThreads = workingSet.Config.TrainingThreadCount is > 0 ? workingSet.Config.TrainingThreadCount : null
+            });
         ITransformer refitModel = refitPipeline.Fit(refitTrainView);
         (float[] refitWeights, float refitBias) = ProBranchHealth.ExtractFusionParameters(refitModel);
         float[] recordedWeights = healthRoot.GetProperty("FusionWeights")
@@ -330,64 +326,23 @@ internal static class TrainingPipelineWorkTests
 
     public static void RunDefaultChecks(string blackPeSamplePath, string whitePeSamplePath)
     {
+        // 已发布的 Pro-Standard 分支按原始 299 列训练，两个 ASCII 比例仍然占位。
+        var fixture = new FileFeatures
+        {
+            PrintableAsciiRatio = 0.25, ExtendedAsciiRatio = 0.5, MaxNonZeroByteRun = 17,
+            PeNumberOfSections = 4, HeadBlockEntropyVar = 1.5
+        };
+        var standard = fixture.ToFloatArray();
+        var written = new float[FeatureSchema.StandardFeatureCount];
+        fixture.WriteTo(written);
+        if (standard[286] != 0.25f || standard[287] != 0.5f || standard[288] != 17 ||
+            standard[290] != 4 || standard[298] != 1.5f || !standard.SequenceEqual(written))
+            throw new InvalidOperationException("Standard 特征与已发布的 299 维模型列序不符。");
+
         AssertSliceMatchesStandalone(blackPeSamplePath, whitePeSamplePath);
         AssertBranchQueueOrderAndDeterminism();
         AssertOofArtifactsAndHealth();
         AssertCacheKeyRevisionAndLegacyCompatibility(blackPeSamplePath, whitePeSamplePath);
-        AssertStandardSkipsMissingFeatures(blackPeSamplePath, whitePeSamplePath);
-    }
-
-    internal static void CheckStandardSkipsMissingFeatures(string blackPeSamplePath, string whitePeSamplePath)
-    {
-        AssertStandardSkipsMissingFeatures(blackPeSamplePath, whitePeSamplePath);
-    }
-
-    private static void AssertStandardSkipsMissingFeatures(string blackPeSamplePath, string whitePeSamplePath)
-    {
-        string root = Path.Combine(Path.GetTempPath(), "xdows-standard-missing-feature-check");
-        TryDeleteDirectory(root);
-        string cache = Path.Combine(root, "cache");
-        string output = Path.Combine(root, "out");
-        Directory.CreateDirectory(cache);
-        Directory.CreateDirectory(output);
-        try
-        {
-            var data = new List<FileData>
-            {
-                new() { FilePath = blackPeSamplePath, Label = true },
-                new() { FilePath = blackPeSamplePath, Label = true },
-                new() { FilePath = whitePeSamplePath, Label = false },
-                new() { FilePath = whitePeSamplePath, Label = false },
-                new() { FilePath = Path.Combine(root, "missing-black.exe"), Label = true },
-                new() { FilePath = Path.Combine(root, "missing-white.exe"), Label = false }
-            };
-            var config = new TrainingConfig
-            {
-                FeatureCacheFolder = cache,
-                ModelPath = Path.Combine(output, "Xdows-Model.zip"),
-                OnnxPath = Path.Combine(output, "Xdows-Model.onnx"),
-                NumberOfIterations = 2,
-                NumberOfLeaves = 5,
-                MinimumExampleCountPerLeaf = 1,
-                StandardMaximumTreeDepth = 3,
-                TrainingThreadCount = 1
-            };
-            string log = CaptureConsole(() =>
-            {
-                var trainer = new ModelTrainer(config);
-                trainer.TrainCore(data, config.ModelPath, config.OnnxPath, flash: false);
-            });
-            if (!log.Contains("有效训练数据：2 个", StringComparison.Ordinal) ||
-                !log.Contains("警告：2 个文件特征为空（提取失败或缺失），已跳过（黑 1，白 1）", StringComparison.Ordinal))
-            {
-                throw new InvalidOperationException("Standard 路径未跳过两个缓存缺失样本，或按标签计数错误。\n" + log);
-            }
-            Console.WriteLine("PASS: Standard skips missing cached features and reports black/white failure counts.");
-        }
-        finally
-        {
-            TryDeleteDirectory(root);
-        }
     }
 
     private static void AssertSliceMatchesStandalone(string blackPeSamplePath, string whitePeSamplePath)
@@ -595,21 +550,19 @@ internal static class TrainingPipelineWorkTests
     {
         if (FeatureSchema.ExtractorRevision != 1)
             throw new InvalidOperationException($"特征提取器基线修订号应为 1，实际 {FeatureSchema.ExtractorRevision}。");
-        if (FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 66) != "flash:4:66" ||
-            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Standard, 299) != "standard:3:299" ||
-            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Pro, 5141) != ProBranches.ComputeFeatureLayoutHash())
+        if (FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 128) != "flash:5:128" ||
+            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Pro, 5203) != ProBranches.ComputeFeatureLayoutHash())
         {
             throw new InvalidOperationException("基线提取器修订号 1 的缓存键没有保持旧的键格式。");
         }
-        if (FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 66, 2) != "flash:4:66:r2" ||
-            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Standard, 299, 2) != "standard:3:299:r2" ||
-            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Pro, 5141, 2) != ProBranches.ComputeFeatureLayoutHash() + ":r2")
+        if (FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 128, 2) != "flash:5:128:r2" ||
+            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Pro, 5203, 2) != ProBranches.ComputeFeatureLayoutHash() + ":r2")
         {
             throw new InvalidOperationException("提取器修订号变化没有改变缓存键。");
         }
         try
         {
-            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 66, 0);
+            FeatureCacheStore.ResolveLayoutHash(FeatureCacheModelType.Flash, 128, 0);
             throw new InvalidOperationException("非正提取器修订号应被拒绝。");
         }
         catch (ArgumentOutOfRangeException)
@@ -633,7 +586,7 @@ internal static class TrainingPipelineWorkTests
             string indexPath = Path.Combine(root, "data", "Flash", "index.json");
             using (JsonDocument indexDocument = JsonDocument.Parse(File.ReadAllText(indexPath)))
             {
-                if (indexDocument.RootElement.GetProperty("LayoutHash").GetString() != "flash:4:66" ||
+                if (indexDocument.RootElement.GetProperty("LayoutHash").GetString() != "flash:5:128" ||
                     indexDocument.RootElement.GetProperty("ExtractorRevision").GetInt32() != FeatureSchema.ExtractorRevision)
                 {
                     throw new InvalidOperationException("新写入的 Flash 缓存索引没有记录显式提取器修订号。");

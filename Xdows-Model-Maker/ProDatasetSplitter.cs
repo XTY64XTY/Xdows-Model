@@ -201,7 +201,7 @@ internal static class ProDatasetReporter
         if (diagnostics.SamplesWithoutContentHash > 0)
             Console.WriteLine(
                 $"  提示: {diagnostics.SamplesWithoutContentHash} 个样本没有内容哈希，未参与去重" +
-                "（Standard/Flash 模式加载的数据不计算哈希，改用 Pro 模式加载可补齐）。");
+                "（Flash 模式加载的数据不计算哈希，改用 Pro 模式加载可补齐）。");
 
         Console.WriteLine($"  切分方式: {(diagnostics.Mode == ProDatasetSplitMode.TimeOrdered ? "时间切分" : "分层随机切分")}");
 

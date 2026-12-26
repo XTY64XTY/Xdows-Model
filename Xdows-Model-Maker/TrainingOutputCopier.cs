@@ -26,7 +26,6 @@ internal static class TrainingOutputCopier
     {
         string[] modelFileNames =
         [
-            ModelLayout.StandardFileName,
             ModelLayout.FlashFileName,
             ModelLayout.ProFusionFileName
         ];

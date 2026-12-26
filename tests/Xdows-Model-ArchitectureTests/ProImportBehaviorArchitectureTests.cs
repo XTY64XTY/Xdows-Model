@@ -211,12 +211,12 @@ internal static class ProImportBehaviorArchitectureTests
         {
             throw new InvalidOperationException("ImportBehavior 维度不等于 DLL 哈希 + API 哈希 + 统计特征。");
         }
-        if (FeatureSchema.FlashFeatureCount != 66 || FeatureSchema.ProHybridFeatureCount != 5141 || FeatureSchema.ProImportBehaviorCount != 4624)
+        if (FeatureSchema.FlashFeatureCount != 128 || FeatureSchema.ProHybridFeatureCount != 5203 || FeatureSchema.ProImportBehaviorCount != 4624)
             throw new InvalidOperationException("Flash/Pro/ImportBehavior 维度与设计不一致。");
         if (FeatureSchema.ProFusionFeatureCount != 5)
             throw new InvalidOperationException("融合维度必须为 5。");
 
-        Console.WriteLine("PASS: Pro 特征 Schema 偏移自洽（Flash 66 维 / Pro 5141 维）。");
+        Console.WriteLine("PASS: Pro 特征 Schema 偏移自洽（Flash 128 维 / Pro 5203 维）。");
     }
 
     private static void AssertProBranchLayout()
@@ -262,7 +262,6 @@ internal static class ProImportBehaviorArchitectureTests
         // 必需清单必须覆盖融合模型、每个分支与 Pro 模型清单。
         string[] required =
         [
-            ModelLayout.StandardFileName,
             ModelLayout.FlashFileName,
             ModelLayout.ProFusionFileName,
             ProModelManifest.FileNameFor(ModelLayout.ProFusionFileName)
@@ -278,6 +277,8 @@ internal static class ProImportBehaviorArchitectureTests
             if (!ModelLayout.RequiredFileNames.Contains(name, StringComparer.Ordinal))
                 throw new InvalidOperationException($"必需模型清单缺少 {name}。");
         }
+        if (ModelLayout.RequiredFileNames.Count != required.Length + ProBranches.All.Count)
+            throw new InvalidOperationException("必需文件应为 Flash、Pro 融合模型、五个分支和 Pro 清单。");
         if (ModelLayout.RequiredFileNames.Distinct(StringComparer.Ordinal).Count() != ModelLayout.RequiredFileNames.Count)
             throw new InvalidOperationException("必需模型清单包含重复项。");
 

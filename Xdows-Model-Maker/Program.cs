@@ -35,7 +35,7 @@ internal class Program
             // 无法切换编码时按原有代码页输出。
         }
 
-        // --train-all [featureCacheFolder] [--no-copy]：全量；--train <flash|standard|pro> [featureCacheFolder] [--no-copy]：单模型。
+        // --train-all [featureCacheFolder] [--no-copy]：全量；--train <flash|pro> [featureCacheFolder] [--no-copy]：单模型。
         if (args.Length > 0 &&
             (args[0].Equals("--train-all", StringComparison.OrdinalIgnoreCase) ||
              args[0].Equals("--train", StringComparison.OrdinalIgnoreCase)))
@@ -52,7 +52,6 @@ internal class Program
         {
             new() { Text = "特征训练", Type = MenuItemType.Header },
             new() { Text = "Flash 模型", Type = MenuItemType.Checkbox, IsChecked = false },
-            new() { Text = "Standard 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "Pro 模型", Type = MenuItemType.Checkbox, IsChecked = false },
             new() { Text = "", Type = MenuItemType.Header },
             new() { Text = "开始训练", Type = MenuItemType.Action },
@@ -128,10 +127,10 @@ internal class Program
     }
 
     private const string NonInteractiveUsage =
-        "用法: Xdows-Model-Maker --train <flash|standard|pro> [featureCacheFolder] [--no-copy]\n" +
+        "用法: Xdows-Model-Maker --train <flash|pro> [featureCacheFolder] [--no-copy]\n" +
         "      Xdows-Model-Maker --train-all [featureCacheFolder] [--no-copy]";
 
-    /// <summary>非交互训练的解析结果。<see cref="Models"/> 里的名字与菜单项一致（Flash / Standard / Pro）。</summary>
+    /// <summary>非交互训练的解析结果。<see cref="Models"/> 里的名字与菜单项一致（Flash / Pro）。</summary>
     internal sealed record NonInteractiveTrainingRequest(
         IReadOnlyList<string> Models,
         string? FeatureCacheFolder,
@@ -175,7 +174,7 @@ internal class Program
     }
 
     /// <summary>
-    /// 解析 --train-all [featureCacheFolder] [--no-copy] 与 --train &lt;flash|standard|pro&gt; [featureCacheFolder] [--no-copy]。
+    /// 解析 --train-all [featureCacheFolder] [--no-copy] 与 --train &lt;flash|pro&gt; [featureCacheFolder] [--no-copy]。
     /// 模型名未知、参数无法识别或特征缓存目录多于一个时返回 null，并在 <paramref name="error"/> 里给出原因。
     /// </summary>
     internal static NonInteractiveTrainingRequest? ParseNonInteractiveArguments(string[] args, out string? error)
@@ -186,7 +185,7 @@ internal class Program
         string[] models;
         if (trainAll)
         {
-            models = ["Standard", "Flash", "Pro"];
+            models = ["Flash", "Pro"];
         }
         else
         {
@@ -194,7 +193,6 @@ internal class Program
             models = name?.ToLowerInvariant() switch
             {
                 "flash" => ["Flash"],
-                "standard" => ["Standard"],
                 "pro" => ["Pro"],
                 _ => []
             };
@@ -394,10 +392,9 @@ internal class Program
     private static bool ExecuteTraining(TrainingConfig config, List<MenuItem> menuItems, string? commandLine = null)
     {
         bool trainFlash = IsChecked(menuItems, "Flash 模型");
-        bool trainStandard = IsChecked(menuItems, "Standard 模型");
         bool trainPro = IsChecked(menuItems, "Pro 模型");
 
-        if (!trainFlash && !trainStandard && !trainPro)
+        if (!trainFlash && !trainPro)
         {
             Console.WriteLine("\n请至少选择一个模型进行训练！");
             return false;
@@ -407,7 +404,6 @@ internal class Program
         DataLoadMode mode = DataLoadMode.ProMetadataOnly;
 
         var selectedModels = new List<string>();
-        if (trainStandard) selectedModels.Add("Standard");
         if (trainFlash) selectedModels.Add("Flash");
         if (trainPro) selectedModels.Add("Pro");
 
@@ -426,9 +422,9 @@ internal class Program
                     return false;
 
                 var trainer = new ModelTrainer(config);
-                // train-all（同时训练 Pro 与 Standard/Flash）：只构建一次 Pro 特征缓存，
-                // Standard / Flash 从 Pro 混合特征对应的切片派生，避免整份数据集重复提取。
-                if (trainPro && (trainStandard || trainFlash))
+                // train-all（同时训练 Pro 与 Flash）：只构建一次 Pro 特征缓存，
+                // Flash 从 Pro 混合特征对应的切片派生，避免整份数据集重复提取。
+                if (trainPro && trainFlash)
                     trainer.EnableSharedProFeatureSource();
                 var testSamples = SelectPredictionSamples(data);
                 var outcomes = new List<TrainingModelOutcome>();
@@ -437,43 +433,6 @@ internal class Program
                 int stageCount = selectedModels.Count;
 
                 // 单个模型失败只结束该阶段（标记失败、记录结果），不中断其余模型。
-                if (trainStandard)
-                {
-                    stage++;
-                    var stageStopwatch = System.Diagnostics.Stopwatch.StartNew();
-                    TrainingUi.Stage("Standard", "训练 Standard 模型", stage, stageCount);
-                    ITransformer? model = null;
-                    string? failure = null;
-                    try
-                    {
-                        config.PrintStandardConfig();
-                        model = trainer.TrainModel(data);
-                        // TrainCore 没有有效数据时返回 null：不能直接拿去预测。
-                        if (model == null)
-                            TrainingUi.Error("Standard 模型训练失败，跳过预测测试。");
-                        else
-                        {
-                            TrainingUi.Info("对部分样本进行预测测试:");
-                            WritePredictionPairs(testSamples, sample => trainer.Predict(model, sample));
-                        }
-                    }
-                    catch (Exception ex)
-                    {
-                        failure = ex.Message;
-                        Console.WriteLine($"堆栈跟踪: {ex.StackTrace}");
-                    }
-
-                    stageStopwatch.Stop();
-                    TrainingUi.StageEnd("Standard", model != null, stageStopwatch.Elapsed, failure);
-                    outcomes.Add(new TrainingModelOutcome(
-                        "Standard", model != null, stageStopwatch.Elapsed, config.ModelPath, config.OnnxPath, trainer.LastTrainingMetrics));
-                    if (model != null)
-                    {
-                        TrainingUi.Success($"ML.NET 模型已保存至: {config.ModelPath}");
-                        TrainingUi.Success($"ONNX 模型已保存至: {config.OnnxPath}");
-                    }
-                }
-
                 if (trainFlash)
                 {
                     stage++;

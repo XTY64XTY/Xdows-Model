@@ -15,15 +15,6 @@ if (args.Length > 0 && args[0].Equals("--benchmark-pro-prepare", StringCompariso
     return;
 }
 
-if (args.Length > 0 && args[0].Equals("--benchmark-standard-train", StringComparison.OrdinalIgnoreCase))
-{
-    RunStandardTrainingBenchmark(
-        args.Length > 1 ? int.Parse(args[1]) : 200,
-        args.Length > 2 ? args[2] : @"D:\Code\Model\Files\Black",
-        args.Length > 3 ? args[3] : @"D:\Code\Model\Files\White");
-    return;
-}
-
 if (args.Length > 0 && args[0].Equals("--check-flash-region-equivalence", StringComparison.OrdinalIgnoreCase))
 {
     // 需要真实样本目录：[每类随机文件数=2500] [黑样本目录] [白样本目录] [每类 512KB-10MB 与 >10MB 文件数=300] [种子]。
@@ -71,9 +62,9 @@ if (args.Length > 0 && args[0].Equals("--time-extraction", StringComparison.Ordi
     return;
 }
 
-if (args.Length > 0 && args[0].Equals("--profile-standard", StringComparison.OrdinalIgnoreCase))
+if (args.Length > 0 && args[0].Equals("--profile-pro-standard", StringComparison.OrdinalIgnoreCase))
 {
-    // [文件]：单个文件上 Standard 提取的分段耗时，用来定位剩余时间花在哪里。
+    // [文件]：单个文件上 Pro-Standard 分支提取的分段耗时，用来定位剩余时间花在哪里。
     ExtractionTimingTests.Profile(args[1]);
     return;
 }
@@ -164,14 +155,6 @@ if (args.Length > 0 && args[0].Equals("--benchmark-pro-train", StringComparison.
     return;
 }
 
-if (args.Length > 0 && args[0].Equals("--check-standard-missing-feature", StringComparison.OrdinalIgnoreCase))
-{
-    TrainingPipelineWorkTests.CheckStandardSkipsMissingFeatures(
-        Path.Combine(Environment.SystemDirectory, "kernel32.dll"),
-        Path.Combine(Environment.SystemDirectory, "notepad.exe"));
-    return;
-}
-
 if (args.Length > 0 && args[0].Equals("--check-training-ui-output", StringComparison.OrdinalIgnoreCase))
 {
     TrainingUiArchitectureTests.Run();
@@ -196,9 +179,6 @@ AssertDecision(4, 96, AdaptiveIntermediateDecision.FinalSafe, "Flash safe-exit b
 AssertDecision(4.0001f, 96, AdaptiveIntermediateDecision.Escalate, "Flash value above safe-exit boundary");
 AssertDecision(50, 96, AdaptiveIntermediateDecision.Escalate, "Flash uncertainty escalation");
 AssertDecision(99, 96, AdaptiveIntermediateDecision.Escalate, "Flash suspicious result must reach Pro");
-AssertDecision(8, 92, AdaptiveIntermediateDecision.FinalSafe, "Standard safe-exit boundary");
-AssertDecision(8.0001f, 92, AdaptiveIntermediateDecision.Escalate, "Standard value above safe-exit boundary");
-AssertDecision(99, 92, AdaptiveIntermediateDecision.Escalate, "Standard suspicious result must reach Pro");
 
 string peSamplePath = Path.Combine(Environment.SystemDirectory, "notepad.exe");
 AssertAdaptiveInvoker(peSamplePath);
@@ -217,8 +197,6 @@ for (int i = 0; i < composed.Length; i++)
 
 Console.WriteLine("PASS: Adaptive intermediate stages cannot create a positive verdict.");
 
-AssertStandardThresholdSelection();
-AssertStandardStratifiedSplit();
 AssertProFeatureCacheReuse();
 AssertProBranchCopy();
 AssertThresholdSweepEquivalence();
@@ -242,7 +220,6 @@ TrainingPipelineWorkTests.RunDefaultChecks(
 ProImportBehaviorArchitectureTests.Run(peSamplePath);
 BrewTotalEngineProtocolTests.Run(peSamplePath);
 TrainingUiArchitectureTests.Run();
-Console.WriteLine("PASS: Standard training policy preserves class balance and optimizes recall under an FPR cap.");
 Console.WriteLine("PASS: Pro training reuses prepared features and branch copies preserve feature values.");
 Console.WriteLine("PASS: Threshold sweep matches the exhaustive per-row confusion matrix.");
 Console.WriteLine("PASS: Cost-sensitive threshold selection minimizes the weighted error cost.");
@@ -253,15 +230,24 @@ Console.WriteLine("PASS: LightGBM thread resolution prefers physical cores and h
 
 static void AssertModelModeContract()
 {
-    if ((int)ModelMode.Standard != 0 ||
-        (int)ModelMode.Flash != 1 ||
-        (int)ModelMode.Pro != 2 ||
-        (int)ModelMode.Adaptive != 3)
+    if (Enum.GetValues<ModelMode>().Length != 3 ||
+        (int)ModelMode.Flash != 0 ||
+        (int)ModelMode.Pro != 1 ||
+        (int)ModelMode.Adaptive != 2)
     {
         throw new InvalidOperationException("Model mode values no longer match the native ABI contract.");
     }
 
-    Console.WriteLine("PASS: Adaptive model mode matches the native ABI contract.");
+    foreach (var getThreshold in new Func<ModelMode, float>[] { ModelInvoker.GetThreshold, ModelInvoker.GetRecommendedThreshold })
+    {
+        try
+        {
+            getThreshold((ModelMode)3);
+            throw new InvalidOperationException("Unknown modes must not silently select a threshold.");
+        }
+        catch (ArgumentOutOfRangeException) { }
+    }
+    Console.WriteLine("PASS: Flash, Pro and Adaptive match the native ABI contract.");
 }
 
 static void AssertAdaptiveInvoker(string samplePath)
@@ -380,38 +366,6 @@ static void AssertModelDirectoryLayout()
     }
 
     Console.WriteLine($"PASS: 模型统一放在 {ModelLayout.ModelDirectoryName} 子目录，源目录与构建输出都已就位。");
-}
-
-static void AssertStandardThresholdSelection()
-{
-    var rows = new List<ThresholdEvaluationRow>
-    {
-        new() { Label = true, Probability = 0.95f },
-        new() { Label = true, Probability = 0.85f },
-        new() { Label = false, Probability = 0.91f },
-        new() { Label = false, Probability = 0.80f },
-        new() { Label = false, Probability = 0.30f },
-        new() { Label = false, Probability = 0.20f }
-    };
-
-    var result = StandardTrainingPolicy.FindThresholdAtMaximumFalsePositiveRate(rows, 0.25);
-    if (result.Metrics.TruePositiveRate != 1.0 || result.Metrics.FalsePositiveRate > 0.25)
-        throw new InvalidOperationException("Standard threshold selection did not maximize recall under the FPR cap.");
-}
-
-static void AssertStandardStratifiedSplit()
-{
-    var rows = Enumerable.Range(0, 20)
-        .Select(index => new BinaryTrainingData
-        {
-            Features = new float[FileFeatures.FeatureCount],
-            Label = index < 10
-        })
-        .ToList();
-
-    var split = StandardTrainingPolicy.CreateStratifiedHoldout(rows, 0.2, 43846);
-    if (split.Test.Count != 4 || split.Test.Count(row => row.Label) != 2 || split.Test.Count(row => !row.Label) != 2)
-        throw new InvalidOperationException("Standard holdout is not stratified by class.");
 }
 
 static void AssertProFeatureCacheReuse()
@@ -564,17 +518,17 @@ static void AssertThresholdManifestRejection()
     Directory.CreateDirectory(directory);
     try
     {
-        string modelPath = Path.Combine(directory, "Xdows-Model.onnx");
+        string modelPath = Path.Combine(directory, ModelLayout.FlashFileName);
         File.WriteAllText(modelPath, "placeholder");
         string manifestPath = ModelThresholdManifest.ResolvePath(modelPath);
 
-        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Standard), out _, out string? missingReason))
+        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Flash), out _, out string? missingReason))
             throw new InvalidOperationException("A missing manifest must not be reported as loaded.");
         if (missingReason != null)
             throw new InvalidOperationException("A missing manifest is expected, so it must not report a failure reason.");
 
         File.WriteAllText(manifestPath, "{ not json");
-        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Standard), out _, out string? corruptReason))
+        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Flash), out _, out string? corruptReason))
             throw new InvalidOperationException("A corrupt manifest must be rejected.");
         if (string.IsNullOrEmpty(corruptReason))
             throw new InvalidOperationException("A corrupt manifest must explain why it was rejected.");
@@ -584,17 +538,17 @@ static void AssertThresholdManifestRejection()
             ModelMode = nameof(ModelMode.Pro),
             RecommendedThreshold = 50
         }.Save(modelPath);
-        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Standard), out _, out string? modeReason))
+        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Flash), out _, out string? modeReason))
             throw new InvalidOperationException("A manifest for another model mode must be rejected.");
         if (string.IsNullOrEmpty(modeReason))
             throw new InvalidOperationException("A mode mismatch must explain why it was rejected.");
 
         new ModelThresholdManifest
         {
-            ModelMode = nameof(ModelMode.Standard),
+            ModelMode = nameof(ModelMode.Flash),
             RecommendedThreshold = 150
         }.Save(modelPath);
-        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Standard), out _, out string? rangeReason))
+        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Flash), out _, out string? rangeReason))
             throw new InvalidOperationException("An out-of-range threshold must be rejected.");
         if (string.IsNullOrEmpty(rangeReason))
             throw new InvalidOperationException("An out-of-range threshold must explain why it was rejected.");
@@ -602,10 +556,10 @@ static void AssertThresholdManifestRejection()
         new ModelThresholdManifest
         {
             SchemaVersion = ModelThresholdManifest.CurrentSchemaVersion + 1,
-            ModelMode = nameof(ModelMode.Standard),
+            ModelMode = nameof(ModelMode.Flash),
             RecommendedThreshold = 50
         }.Save(modelPath);
-        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Standard), out _, out string? versionReason))
+        if (ModelThresholdManifest.TryLoad(modelPath, nameof(ModelMode.Flash), out _, out string? versionReason))
             throw new InvalidOperationException("An unknown manifest version must be rejected.");
         if (string.IsNullOrEmpty(versionReason))
             throw new InvalidOperationException("An unknown manifest version must explain why it was rejected.");
@@ -735,57 +689,6 @@ static ThresholdMetrics ComputeThresholdMetricsExhaustively(List<ThresholdEvalua
     }
 
     return ModelTrainer.CreateThresholdMetrics(truePositive, falseNegative, falsePositive, trueNegative);
-}
-
-static void RunStandardTrainingBenchmark(int sampleCountPerClass, string sourceBlack, string sourceWhite)
-{
-    string benchmarkRoot = Path.Combine(Path.GetTempPath(), $"xdows-model-standard-benchmark-{Guid.NewGuid():N}");
-    string blackFolder = Path.Combine(benchmarkRoot, "Black");
-    string whiteFolder = Path.Combine(benchmarkRoot, "White");
-    Directory.CreateDirectory(blackFolder);
-    Directory.CreateDirectory(whiteFolder);
-
-    try
-    {
-        CopySamples(sourceBlack, blackFolder, sampleCountPerClass, skipCount: 0);
-        CopySamples(sourceWhite, whiteFolder, sampleCountPerClass, skipCount: sampleCountPerClass);
-
-        List<FileData> data = DataLoader.LoadData(blackFolder, whiteFolder, mode: DataLoadMode.Both);
-        var config = new TrainingConfig
-        {
-            BlackFolder = blackFolder,
-            WhiteFolder = whiteFolder,
-            NumberOfIterations = 60,
-            FlashNumberOfIterations = 60,
-            ModelPath = Path.Combine(benchmarkRoot, "Xdows-Model.zip"),
-            OnnxPath = Path.Combine(benchmarkRoot, "Xdows-Model.onnx"),
-            FlashModelPath = Path.Combine(benchmarkRoot, "Xdows-Model-Flash.zip"),
-            FlashOnnxPath = Path.Combine(benchmarkRoot, "Xdows-Model-Flash.onnx")
-        };
-
-        var trainer = new ModelTrainer(config);
-        var stopwatch = Stopwatch.StartNew();
-        trainer.TrainModel(data);
-        double standardSeconds = stopwatch.Elapsed.TotalSeconds;
-        stopwatch.Restart();
-        trainer.TrainFlashModel(data);
-        double flashSeconds = stopwatch.Elapsed.TotalSeconds;
-
-        Console.WriteLine(
-            $"BENCHMARK StandardTrain samples={data.Count} standard={standardSeconds:F3}s flash={flashSeconds:F3}s " +
-            $"standardOnnx={Sha256OfFile(config.OnnxPath)} flashOnnx={Sha256OfFile(config.FlashOnnxPath)}");
-    }
-    finally
-    {
-        Directory.Delete(benchmarkRoot, recursive: true);
-    }
-}
-
-static string Sha256OfFile(string path)
-{
-    using System.Security.Cryptography.SHA256 sha = System.Security.Cryptography.SHA256.Create();
-    using FileStream stream = File.OpenRead(path);
-    return Convert.ToHexString(sha.ComputeHash(stream))[..16];
 }
 
 static void RunThresholdSweepBenchmark(int rowCount)

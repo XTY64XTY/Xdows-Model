@@ -1,5 +1,7 @@
 # Xdows Model 架构优化方案（对标 SevenEngineV4 + 平台排行榜）
 
+> 历史评测记录：下文保留当时的模型名称、维度和指标。当前版本已移除独立 Standard，Pro 保留 299 维 Standard 分支；运行模式与部署约定见 [README](../README.md)。
+
 > 对标对象 1：`\\win-7oug0l03q2s.tail8c8120.ts.net\DriveD\Administrator\Desktop\SevenEngineV4\Train`  
 > 对标对象 2：平台公开排行榜（48 个引擎，语料 3,881 恶意 + 7,729 白 = 11,610 文件）  
 > 现状基线：本仓库 `full-training.log`（2026-12-13 全量训练，146,116 样本）  

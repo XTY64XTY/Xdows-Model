@@ -7,32 +7,28 @@ namespace Xdows_Model_Invoker
 {
     public enum ModelMode
     {
-        Standard = 0,
-        Flash = 1,
-        Pro = 2,
-        Adaptive = 3
+        Flash = 0,
+        Pro = 1,
+        Adaptive = 2
     }
 
     public static class ModelInvoker
     {
-        private const string DefaultModelFileName = "Xdows-Model.onnx";
-        private const string DefaultFlashModelFileName = "Xdows-Model-Flash.onnx";
-        private const string DefaultProModelFileName = "Xdows-Model-Pro.onnx";
+        private const string DefaultFlashModelFileName = ModelLayout.FlashFileName;
+        private const string DefaultProModelFileName = ModelLayout.ProFusionFileName;
         private static readonly TrainingConfig _defaultConfig = new();
         private static readonly Lock _initLock = new();
         private static InferenceSession? _session;
         private static string? _loadedModelPath;
-        private static ModelMode _mode = ModelMode.Standard;
+        private static ModelMode _mode = ModelMode.Flash;
         private static int? _proFeatureDimension;
         private static ProEnsembleSession? _proEnsemble;
         private static AdaptiveModelSession? _adaptiveSession;
-        private static float _standardThreshold = NormalizeThreshold((float)_defaultConfig.StandardThreshold);
         private static float _flashThreshold = NormalizeThreshold((float)_defaultConfig.FlashThreshold);
         private static float _proThreshold = NormalizeThreshold((float)_defaultConfig.ProThreshold);
 
         // 推荐阈值与固定阈值分开存储：固定阈值来自 TrainingConfig（判毒下限），
         // 推荐阈值来自模型旁 *.threshold.json 清单（Suspicious 区间下限）。清单缺失时回退到固定值。
-        private static float _standardRecommendedThreshold = NormalizeThreshold((float)_defaultConfig.StandardThreshold);
         private static float _flashRecommendedThreshold = NormalizeThreshold((float)_defaultConfig.FlashThreshold);
         private static float _proRecommendedThreshold = NormalizeThreshold((float)_defaultConfig.ProThreshold);
 
@@ -87,27 +83,6 @@ namespace Xdows_Model_Invoker
                 fileName);
         }
 
-        public static (ScanVerdict verdict, float probability) PredictWithMlNet(string modelPath, float[] features)
-        {
-            using var session = new InferenceSession(modelPath, CreateSessionOptions());
-            return RunInference(session, features, FileFeatures.FeatureCount, _standardThreshold, _standardRecommendedThreshold);
-        }
-
-        public static (ScanVerdict verdict, float probability) ScanFile(string filePath, string modelPath)
-        {
-            if (!File.Exists(filePath))
-                throw new FileNotFoundException("找不到指定文件", filePath);
-
-            Initialize(modelPath);
-
-            var fileBytes = File.ReadAllBytes(filePath);
-            if (!FeatureExtractor.IsPeFile(fileBytes))
-                throw new NotSupportedException("不支持该文件类型");
-
-            var features = FeatureExtractor.ExtractFromBytes(fileBytes);
-            return PredictWithInitializedModel(features.ToFloatArray());
-        }
-
         public static (ScanVerdict verdict, float probability) ScanFileFlash(string filePath, string modelPath)
         {
             if (!File.Exists(filePath))
@@ -152,11 +127,6 @@ namespace Xdows_Model_Invoker
                 throw new NotSupportedException("不支持该文件类型");
             var proFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes);
             return PredictWithInitializedModel(proFeatures.ToFloatArray());
-        }
-
-        public static void Initialize(string? modelPath = null)
-        {
-            InitializeCore(modelPath ?? EnsureModelAvailable(DefaultModelFileName), ModelMode.Standard);
         }
 
         public static void InitializeFlash(string? modelPath = null)
@@ -227,18 +197,21 @@ namespace Xdows_Model_Invoker
                 if (_session != null && _loadedModelPath == path && _mode == mode)
                     return;
 
-                _session?.Dispose();
-                _proEnsemble?.Dispose();
-                _adaptiveSession?.Dispose();
-                _proEnsemble = null;
-                _adaptiveSession = null;
-                _session = new InferenceSession(path, CreateSessionOptions());
-                _loadedModelPath = path;
-                _mode = mode;
-                _proFeatureDimension = null;
-
-                ValidateFeatureDimension(mode);
-                ApplyThresholdManifest(path, mode);
+                UnloadModel();
+                try
+                {
+                    using var options = CreateSessionOptions();
+                    _session = new InferenceSession(path, options);
+                    _loadedModelPath = path;
+                    _mode = mode;
+                    ValidateFeatureDimension(mode);
+                    ApplyThresholdManifest(path, mode);
+                }
+                catch
+                {
+                    UnloadModel();
+                    throw;
+                }
             }
         }
 
@@ -246,13 +219,6 @@ namespace Xdows_Model_Invoker
         {
             if (_session == null)
                 throw new InvalidOperationException("ModelInvoker 没有初始化");
-
-            int expected = mode switch
-            {
-                ModelMode.Flash => FeatureSchema.FlashFeatureCount,
-                ModelMode.Pro => FeatureSchema.ProHybridFeatureCount,
-                _ => FeatureSchema.StandardFeatureCount
-            };
 
             if (mode == ModelMode.Pro)
             {
@@ -268,8 +234,8 @@ namespace Xdows_Model_Invoker
                     : dims.Length == 1 && dims[0] > 0 ? dims[0]
                     : -1;
 
-                bool validProDimension = mode == ModelMode.Pro && actual == FeatureSchema.ProFusionFeatureCount;
-                if (actual > 0 && actual != expected && !validProDimension)
+                const int expected = FeatureSchema.FlashFeatureCount;
+                if (actual > 0 && actual != expected)
                 {
                     throw new InvalidOperationException(
                         $"{mode} 模型特征维度不匹配：当前模型为 {actual} 维，期望 {expected} 维。");
@@ -287,19 +253,15 @@ namespace Xdows_Model_Invoker
         {
             ArgumentNullException.ThrowIfNull(config);
 
-            float standardThreshold = NormalizeThreshold((float)config.StandardThreshold);
             float flashThreshold = NormalizeThreshold((float)config.FlashThreshold);
             float proThreshold = NormalizeThreshold((float)config.ProThreshold);
 
-            _standardThreshold = standardThreshold;
             _flashThreshold = flashThreshold;
             _proThreshold = proThreshold;
-            _defaultConfig.StandardThreshold = standardThreshold;
             _defaultConfig.FlashThreshold = flashThreshold;
             _defaultConfig.ProThreshold = proThreshold;
 
             // 未加载清单时推荐阈值与固定阈值一致（Suspicious 区间为空，退化为二档判定）。
-            _standardRecommendedThreshold = standardThreshold;
             _flashRecommendedThreshold = flashThreshold;
             _proRecommendedThreshold = proThreshold;
         }
@@ -323,6 +285,8 @@ namespace Xdows_Model_Invoker
         /// </summary>
         private static void ApplyThresholdManifest(string modelPath, ModelMode mode)
         {
+            // 切换同类模型时，不能沿用上一个模型的校准结果。
+            SetRecommendedThreshold(mode, GetThreshold(mode));
             if (!AutoThresholdSelection)
                 return;
 
@@ -337,25 +301,6 @@ namespace Xdows_Model_Invoker
             SetRecommendedThreshold(mode, threshold);
         }
 
-        private static void SetThreshold(ModelMode mode, float threshold)
-        {
-            switch (mode)
-            {
-                case ModelMode.Flash:
-                    _flashThreshold = threshold;
-                    _defaultConfig.FlashThreshold = threshold;
-                    break;
-                case ModelMode.Pro:
-                    _proThreshold = threshold;
-                    _defaultConfig.ProThreshold = threshold;
-                    break;
-                default:
-                    _standardThreshold = threshold;
-                    _defaultConfig.StandardThreshold = threshold;
-                    break;
-            }
-        }
-
         private static void SetRecommendedThreshold(ModelMode mode, float threshold)
         {
             switch (mode)
@@ -367,8 +312,7 @@ namespace Xdows_Model_Invoker
                     _proRecommendedThreshold = threshold;
                     break;
                 default:
-                    _standardRecommendedThreshold = threshold;
-                    break;
+                    throw new ArgumentOutOfRangeException(nameof(mode));
             }
         }
 
@@ -379,7 +323,7 @@ namespace Xdows_Model_Invoker
                 ModelMode.Flash => _flashThreshold,
                 ModelMode.Pro => _proThreshold,
                 ModelMode.Adaptive => _proThreshold,
-                _ => _standardThreshold
+                _ => throw new ArgumentOutOfRangeException(nameof(mode))
             };
         }
 
@@ -393,7 +337,7 @@ namespace Xdows_Model_Invoker
                 ModelMode.Flash => _flashRecommendedThreshold,
                 ModelMode.Pro => _proRecommendedThreshold,
                 ModelMode.Adaptive => _proRecommendedThreshold,
-                _ => _standardRecommendedThreshold
+                _ => throw new ArgumentOutOfRangeException(nameof(mode))
             };
         }
 
@@ -408,7 +352,7 @@ namespace Xdows_Model_Invoker
                 _adaptiveSession = null;
                 _session = null;
                 _loadedModelPath = null;
-                _mode = ModelMode.Standard;
+                _mode = ModelMode.Flash;
                 _proFeatureDimension = null;
             }
         }
@@ -449,7 +393,7 @@ namespace Xdows_Model_Invoker
             {
                 ModelMode.Flash => FeatureSchema.FlashFeatureCount,
                 ModelMode.Pro => GetProFeatureDimension(),
-                _ => FeatureSchema.StandardFeatureCount
+                _ => throw new InvalidOperationException("无效的单模型推理模式。")
             };
 
             if (_mode == ModelMode.Pro && _proEnsemble != null)
@@ -494,17 +438,7 @@ namespace Xdows_Model_Invoker
                 if (!FeatureExtractor.IsPeFile(bytes))
                     throw new NotSupportedException("不支持该文件类型");
 
-                switch (_mode)
-                {
-                    case ModelMode.Pro:
-                        var proFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes);
-                        floatFeatures = proFeatures.ToFloatArray();
-                        break;
-                    default:
-                        var features = FeatureExtractor.ExtractFromBytes(bytes);
-                        floatFeatures = features.ToFloatArray();
-                        break;
-                }
+                floatFeatures = ProHybridFeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
             }
 
             if (phaseObserver == null)
@@ -520,7 +454,7 @@ namespace Xdows_Model_Invoker
         private static void ValidateProFeatureDimension()
         {
             int featureCount = GetProFeatureDimension();
-              if (featureCount == FeatureSchema.ProFusionFeatureCount)
+            if (featureCount == FeatureSchema.ProFusionFeatureCount)
             {
                 if (string.IsNullOrEmpty(_loadedModelPath))
                     throw new InvalidOperationException("Pro 融合模型路径不可用。");

@@ -11,10 +11,9 @@ extern "C" {
 #endif
 
 typedef enum XDOWS_MODEL_NATIVE_MODE {
-    XdowsModelNativeModeStandard = 0,
-    XdowsModelNativeModeFlash = 1,
-    XdowsModelNativeModePro = 2,
-    XdowsModelNativeModeAdaptive = 3
+    XdowsModelNativeModeFlash = 0,
+    XdowsModelNativeModePro = 1,
+    XdowsModelNativeModeAdaptive = 2
 } XDOWS_MODEL_NATIVE_MODE;
 
 typedef enum XDOWS_MODEL_NATIVE_STATUS {
@@ -69,24 +68,22 @@ typedef struct XDOWS_MODEL_NATIVE_SESSION_INFO {
     int Mode;                       // XDOWS_MODEL_NATIVE_MODE
     int FeatureCount;               // 会话特征维度；Pro 为融合模型输入维度（=分支数），Adaptive 为 0
     int AutoThresholdSelection;
-    float FixedStandard;
     float FixedFlash;
     float FixedPro;
-    float RecommendedStandard;
     float RecommendedFlash;
     float RecommendedPro;
     wchar_t* ModelPath;             // 由 DLL 分配，调用方用 XdowsModelNativeFreeString 释放
 } XDOWS_MODEL_NATIVE_SESSION_INFO;
 
 // 进程级阈值配置，对齐 Managed 的静态 ConfigureThresholds / AutoThresholdSelection。
-// fixedThresholds 指向 3 个百分比（Standard, Flash, Pro），须为有限 0..100 值。
+// fixedThresholds 指向 2 个百分比（Flash, Pro），须为有限 0..100 值。
 // 只影响之后新建的会话。
 XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativeConfigureThresholds(
     const float* fixedThresholds,
     int autoThresholdSelection);
 
-// 按调用方给定的特征向量直接推理，对齐 Managed PredictWithMlNet / RunProbability。
- // Standard 需 299 维、Flash 需 66 维、Pro 为混合特征（5141）或五路融合向量（5）；
+// 按调用方给定的特征向量直接推理。
+// Flash 需 128 维、Pro 为混合特征（5203）或五路融合向量（5）；
 // Adaptive 会话不支持。结果复用 XDOWS_MODEL_NATIVE_SCAN_RESULT，DetectionName 恒为 NULL。
 XDOWS_MODEL_NATIVE_API int __stdcall XdowsModelNativePredict(
     void* session,

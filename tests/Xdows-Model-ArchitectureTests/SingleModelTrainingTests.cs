@@ -17,19 +17,20 @@ internal static class SingleModelTrainingTests
     {
         AssertNonInteractiveArguments();
         AssertFlashHoldoutSplit();
+        AssertFlashCalibration();
         AssertFailedFlashFeaturesAreSkipped(blackPeSamplePath, whitePeSamplePath);
         Console.WriteLine("PASS: 非交互训练参数解析正确；Flash 保留测试集切分确定、可增长且按类别分层；提取失败的 Flash 样本被剔除而不是变成全零行。");
     }
 
     private static void AssertNonInteractiveArguments()
     {
-        // --train-all 不带新参数时与旧行为一致：三个模型、默认特征缓存目录、训练成功后复制产物。
+        // --train-all 训练两个模型、默认特征缓存目录、训练成功后复制产物。
         NonInteractiveTrainingRequest all = Accept("--train-all");
-        if (!all.Models.SequenceEqual(["Standard", "Flash", "Pro"]) ||
+        if (!all.Models.SequenceEqual(["Flash", "Pro"]) ||
             all.FeatureCacheFolder != null ||
             all.NoCopy)
         {
-            throw new InvalidOperationException("--train-all 的默认解析结果与旧行为不一致。");
+            throw new InvalidOperationException("--train-all 的默认解析结果应为 Flash 与 Pro。");
         }
 
         NonInteractiveTrainingRequest allWithCache = Accept("--train-all", @"D:\Code\Model\Files\Feature");
@@ -45,12 +46,12 @@ internal static class SingleModelTrainingTests
         foreach (string[] args in noCopyArgumentSets)
         {
             NonInteractiveTrainingRequest request = Accept(args);
-            if (!request.NoCopy || request.FeatureCacheFolder != @"D:\cache" || request.Models.Count != 3)
+            if (!request.NoCopy || request.FeatureCacheFolder != @"D:\cache" || request.Models.Count != 2)
                 throw new InvalidOperationException($"--train-all 没有识别出 --no-copy：[{string.Join(" ", args)}]。");
         }
 
         // --train <model>：只训练指定模型；模型名大小写不敏感。
-        foreach (var (name, expected) in new[] { ("flash", "Flash"), ("Standard", "Standard"), ("PRO", "Pro") })
+        foreach (var (name, expected) in new[] { ("flash", "Flash"), ("PRO", "Pro") })
         {
             NonInteractiveTrainingRequest single = Accept("--train", name, @"D:\cache", "--no-copy");
             if (!single.Models.SequenceEqual([expected]) || single.FeatureCacheFolder != @"D:\cache" || !single.NoCopy)
@@ -61,6 +62,7 @@ internal static class SingleModelTrainingTests
         if (!flashDefault.Models.SequenceEqual(["Flash"]) || flashDefault.FeatureCacheFolder != null || flashDefault.NoCopy)
             throw new InvalidOperationException("--train flash 不带可选参数时应使用默认特征缓存目录并复制产物。");
 
+        Reject("未知的模型名称", "--train", "standard");
         Reject("未知的模型名称", "--train", "turbo");
         Reject("缺少模型名称", "--train");
         Reject("无法识别的参数", "--train-all", "--nocoopy");
@@ -199,6 +201,40 @@ internal static class SingleModelTrainingTests
         return keys;
     }
 
+    private static void AssertFlashCalibration()
+    {
+        string root = Path.Combine(Path.GetTempPath(), "xdows-flash-split");
+        var config = new TrainingConfig { BlackFolder = root, WhiteFolder = root, FlashTargetFalsePositiveRate = 0.25 };
+        var files = Enumerable.Range(0, 200).Select(i => new FileData
+        {
+            FilePath = Path.Combine(root, $"sample-{i}.exe"), Label = i % 2 == 0
+        }).ToList();
+        var rows = files.Select((file, i) => new FlashBinaryTrainingData { Features = [i], Label = file.Label }).ToList();
+        var split = FlashHoldoutSplit.Partition(files, root, root);
+        var original = FlashPeCalibration.Split(split, rows, files, config);
+        int test = split.TestIndices[0], calibration = original.Calibration[0];
+        rows[original.Fit[0]].Features = [.. rows[test].Features];
+        rows[original.Fit[1]].Features = [.. rows[calibration].Features];
+        rows[original.Calibration[1]].Features = [.. rows[test].Features];
+        var actual = FlashPeCalibration.Split(split, rows, files, config);
+        if (actual.Excluded != 3 || !actual.Fit.SequenceEqual(original.Fit.Skip(2)) ||
+            !actual.Calibration.SequenceEqual(original.Calibration.Where(i => i != original.Calibration[1])))
+            throw new InvalidOperationException("Flash 同特征向量跨集去重没有遵守测试、校准、拟合的优先级。");
+
+        ThresholdEvaluationRow[] scores =
+        [
+            new() { Label = false, Probability = 0.1f }, new() { Label = false, Probability = 0.2f },
+            new() { Label = false, Probability = 0.75f }, new() { Label = false, Probability = 0.75f },
+            new() { Label = true, Probability = 0.75f }, new() { Label = true, Probability = 0.875f }
+        ];
+        config.FalsePositiveCostRatio = 0.1; // 无约束的最小代价会选 75%，但同分白样本不能拆开。
+        if (FlashPeCalibration.SelectThreshold(scores, config) != 87.5)
+            throw new InvalidOperationException("Flash 校准未正确处理 FPR 上限处的同分组。");
+        config.FlashThreshold = 70;
+        if (FlashPeCalibration.SelectThreshold(scores, config) != config.FlashThreshold)
+            throw new InvalidOperationException("无法满足误报预算时，推荐阈值必须退回固定阈值。");
+    }
+
     private static void AssertFailedFlashFeaturesAreSkipped(string blackPeSamplePath, string whitePeSamplePath)
     {
         if (TrainingUi.IsSessionActive)
@@ -212,14 +248,23 @@ internal static class SingleModelTrainingTests
         Directory.CreateDirectory(whiteFolder);
         try
         {
+            // 每份样本用不同的文件长度，避免整组副本因与外层测试集重复而被排除。
+            static void WriteFixture(string source, string destination, int index)
+            {
+                using var input = File.OpenRead(source);
+                using var output = File.Create(destination);
+                input.CopyTo(output);
+                output.SetLength(input.Length + (index + 1) * 64);
+            }
+
             const int validPerClass = 30;
             for (int index = 0; index < validPerClass; index++)
             {
-                File.Copy(blackPeSamplePath, Path.Combine(blackFolder, $"black-{index:D3}.dll"));
-                File.Copy(whitePeSamplePath, Path.Combine(whiteFolder, $"white-{index:D3}.exe"));
+                WriteFixture(blackPeSamplePath, Path.Combine(blackFolder, $"black-{index:D3}.dll"), index);
+                WriteFixture(whitePeSamplePath, Path.Combine(whiteFolder, $"white-{index:D3}.exe"), index);
             }
 
-            // 非 PE 文件：Flash 特征提取会抛异常。训练数据按 ProMetadataOnly 加载，FlashFeatures 保持默认值（66 个 0）。
+            // 非 PE 文件：Flash 特征提取会抛异常。训练数据按 ProMetadataOnly 加载，FlashFeatures 保持默认值（128 个 0）。
             File.WriteAllText(Path.Combine(blackFolder, "broken-black.txt"), new string('x', 256));
             File.WriteAllText(Path.Combine(whiteFolder, "broken-white.txt"), new string('x', 256));
 
@@ -230,7 +275,6 @@ internal static class SingleModelTrainingTests
                 FeatureCacheFolder = Path.Combine(root, "Feature"),
                 FlashModelPath = Path.Combine(outputDirectory, "Xdows-Model-Flash.zip"),
                 FlashOnnxPath = Path.Combine(outputDirectory, "Xdows-Model-Flash.onnx"),
-                NumberOfIterations = 10,
                 FlashNumberOfIterations = 10
             };
             List<FileData> data = DataLoader.LoadData(blackFolder, whiteFolder, mode: DataLoadMode.ProMetadataOnly);
@@ -277,7 +321,7 @@ internal static class SingleModelTrainingTests
 
             string firstMetrics = EvaluationBlock(firstRun);
             if (firstMetrics.Length == 0 || firstMetrics != EvaluationBlock(secondRun))
-            throw new InvalidOperationException("先训练 Standard 再训练 Flash 时，评估指标与第一次不一致。");
+                throw new InvalidOperationException("预热后重新训练 Flash 时，评估指标与第一次不一致。");
         }
         finally
         {
