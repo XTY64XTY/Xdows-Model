@@ -28,7 +28,7 @@
       这里只做 Content 复制，不再用 EmbeddedResource 内嵌：内嵌会让 dll 多出 20+ MB，
       而模型本来就要随输出目录一起分发。加载端见 ModelInvoker.EnsureModelAvailable。
     -->
-    <Content Include="Models\Xdows-Model-Flash.onnx;Models\Xdows-Model-Pro*.onnx">
+    <Content Include="Models\Xdows-Model-Flash.onnx;Models\Xdows-Model-Pro*.onnx;Models\Xdows-Model-Adaptive*.onnx">
       <Link>Models\%(Filename)%(Extension)</Link>
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
     </Content>

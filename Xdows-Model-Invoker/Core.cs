@@ -517,18 +517,11 @@ namespace Xdows_Model_Invoker
 
         public static AdaptiveModelSession CreateAdaptiveSession(string? modelDirectory = null, TrainingConfig? config = null)
         {
-            string flashPath;
-            string proPath;
-            if (string.IsNullOrWhiteSpace(modelDirectory))
-            {
-                flashPath = EnsureModelAvailable(DefaultFlashModelFileName);
-                proPath = EnsureModelAvailable(DefaultProModelFileName);
-            }
-            else
-            {
-                flashPath = Path.Combine(modelDirectory, DefaultFlashModelFileName);
-                proPath = Path.Combine(modelDirectory, DefaultProModelFileName);
-            }
+            string flashPath = string.IsNullOrWhiteSpace(modelDirectory)
+                ? EnsureModelAvailable(DefaultFlashModelFileName)
+                : Path.Combine(modelDirectory, DefaultFlashModelFileName);
+            // 新复核器只需要同目录的 Pro 阈值清单；仅旧版级联才需要 Pro 权重。
+            string proPath = Path.Combine(Path.GetDirectoryName(flashPath) ?? string.Empty, DefaultProModelFileName);
             TrainingConfig effectiveConfig = config ?? new TrainingConfig();
             AdaptiveRecommendedThresholds recommended = new(
                 (float)effectiveConfig.FlashThreshold,

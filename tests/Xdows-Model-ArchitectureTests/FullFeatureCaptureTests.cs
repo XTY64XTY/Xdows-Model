@@ -69,6 +69,7 @@ internal static class FullFeatureCaptureTests
         public readonly TrainingConfig Config = new();
         public readonly InferenceSession Flash;
         public readonly InferenceSession Pro;
+        public readonly InferenceSession? Review;
         public readonly ProEnsembleSession? Ensemble;
         public readonly int ProSingleDimension;
         public readonly float RecommendedPro;
@@ -81,6 +82,13 @@ internal static class FullFeatureCaptureTests
                 throw new InvalidOperationException("测试输出目录里没有 Models\\Xdows-Model-Pro.onnx。");
 
             Flash = new InferenceSession(flashPath, ModelInvoker.CreateSessionOptions());
+            string reviewPath = Path.Combine(Path.GetDirectoryName(flashPath)!, ModelLayout.AdaptiveReviewFileName);
+            if (File.Exists(reviewPath))
+            {
+                using var options = ModelInvoker.CreateSessionOptions();
+                options.IntraOpNumThreads = 1;
+                Review = new InferenceSession(reviewPath, options);
+            }
             Pro = new InferenceSession(proPath, ModelInvoker.CreateSessionOptions());
             int proDimension = ProEnsembleSession.ReadFeatureDimension(Pro);
             if (proDimension == FeatureSchema.ProFusionFeatureCount)
@@ -101,6 +109,7 @@ internal static class FullFeatureCaptureTests
         public void Dispose()
         {
             Ensemble?.Dispose();
+            Review?.Dispose();
             Pro.Dispose();
             Flash.Dispose();
         }
@@ -180,7 +189,7 @@ internal static class FullFeatureCaptureTests
         {
             SampleRecord baseline = expected[i];
             SampleRecord current = actual[i];
-            if (current.Adaptive.FinalMode == (int)ModelMode.Pro && current.Adaptive.Status == OutcomeStatus.Ok)
+            if (current.Adaptive.FinalMode != (int)ModelMode.Flash && current.Adaptive.Status == OutcomeStatus.Ok)
                 escalated++;
 
             void Record(string? difference)
@@ -198,7 +207,7 @@ internal static class FullFeatureCaptureTests
             Record(CompareOutcome("Flash", baseline.Flash, current.Flash));
             Record(CompareOutcome("Adaptive", baseline.Adaptive, current.Adaptive));
             Record(CompareOutcome("Emulated", baseline.Emulated, current.Emulated));
-            // 级联的结果必须等于由参考向量（Flash 输入 + ComposePro）推出的结果。
+            // 从整文件提取的参考向量应与级联的分区读取结果一致。
             Record(CompareOutcome("Adaptive(级联) vs Emulated(参考)", current.Emulated, current.Adaptive));
 
             comparedPerName["Standard"] = comparedPerName.GetValueOrDefault("Standard") + (current.Standard.Status == OutcomeStatus.Ok ? 1 : 0);
@@ -219,7 +228,7 @@ internal static class FullFeatureCaptureTests
         string summary = string.Join(", ", comparedPerName.Select(pair => $"{pair.Key}={pair.Value}"));
         Console.WriteLine(
             $"PASS: Standard/Pro/级联输入向量与 Adaptive 结果同基线逐位一致，共 {expected.Count} 个文件（{summary}），" +
-            $"其中 {escalated} 个升级到 Pro，不一致 0 处。");
+            $"其中 {escalated} 个进入复核，不一致 0 处。");
     }
 
     // D2：级联升级到 Pro 时由“已读的 head + 续读”拼出的整文件缓冲（AdaptiveModelSession.ReadWholeFile），
@@ -580,7 +589,7 @@ internal static class FullFeatureCaptureTests
             record.CascadePro.Failure = record.Flash.Status != OutcomeStatus.Ok ? record.Flash.Failure : record.Standard.Failure;
         }
 
-        record.Emulated = EmulateCascade(record.Flash, record.CascadePro, models);
+        record.Emulated = EmulateCascade(record.Flash, record.CascadePro, models, bytes);
         return record;
     }
 
@@ -604,7 +613,7 @@ internal static class FullFeatureCaptureTests
     }
 
     // 按 AdaptiveModelSession.ScanFile 的判定顺序，由参考向量推出级联应得的结果。
-    private static Outcome EmulateCascade(Outcome flash, Outcome cascadePro, CascadeModels models)
+    private static Outcome EmulateCascade(Outcome flash, Outcome cascadePro, CascadeModels models, byte[]? bytes)
     {
         var outcome = new Outcome();
         if (flash.Status != OutcomeStatus.Ok)
@@ -622,6 +631,17 @@ internal static class FullFeatureCaptureTests
             outcome.Verdict = (int)ScanVerdict.Clean;
             outcome.ProbabilityBits = BitConverter.SingleToInt32Bits(flashProbability);
             outcome.FinalMode = (int)ModelMode.Flash;
+            return outcome;
+        }
+
+        if (models.Review != null && bytes != null)
+        {
+            var head = bytes[..Math.Min(AdaptiveReviewFeatures.WindowSize, bytes.Length)];
+            var review = AdaptiveReviewFeatures.Compose(head, flash.Values!, flashProbability);
+            float p = ModelInvoker.RunProbability(models.Review, review, review.Length);
+            outcome.ProbabilityBits = BitConverter.SingleToInt32Bits(p);
+            outcome.Verdict = (int)ModelInvoker.ClassifyVerdict(p, (float)models.Config.ProThreshold, models.RecommendedPro);
+            outcome.FinalMode = (int)ModelMode.Adaptive;
             return outcome;
         }
 
@@ -823,7 +843,7 @@ internal static class FullFeatureCaptureTests
         double readNs = now.Sum(bucket => bucket.ReadNs);
         Console.WriteLine(
             $"  TIME 整文件读入（级联之后、系统缓存已热）：{readMiB:F0} MiB，{readNs / 1e6:F0} ms，" +
-            $"升级到 Pro 的文件 {escalatedTotal} 个。");
+            $"进入复核的文件 {escalatedTotal} 个。");
     }
 
     private static Bucket[] Aggregate(List<SampleRecord> records)
@@ -842,7 +862,7 @@ internal static class FullFeatureCaptureTests
             bucket.Bytes += record.Size;
             bucket.StandardOk++;
             bucket.ProOk += record.Pro.Status == OutcomeStatus.Ok ? 1 : 0;
-            bucket.Escalated += record.Adaptive.FinalMode == (int)ModelMode.Pro ? 1 : 0;
+            bucket.Escalated += record.Adaptive.FinalMode != (int)ModelMode.Flash ? 1 : 0;
             bucket.StandardNs += record.StandardNs;
             bucket.ProNs += record.ProNs;
             bucket.CascadeProNs += record.CascadeProNs;

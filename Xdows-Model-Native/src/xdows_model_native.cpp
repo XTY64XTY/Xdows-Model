@@ -46,6 +46,9 @@ namespace
     constexpr int kProImportDllHashDimensions = 512;
     constexpr int kProImportApiHashDimensions = 4096;
     constexpr int kProImportStatsCount = 16;
+    constexpr int kAdaptiveContextCount = kProStructuralFeatureCount + kProImportStatsCount + 64 + 256 + 256;
+    constexpr int kAdaptiveTokenCount = 1024;
+    constexpr int kAdaptiveReviewCount = kFlashFeatureCount + kAdaptiveContextCount + kAdaptiveTokenCount + 1;
     constexpr int kProImportBehaviorFeatureCount =
         kProImportDllHashDimensions + kProImportApiHashDimensions + kProImportStatsCount;
     constexpr std::uint32_t kImportHashSeed = 2166136261u;
@@ -178,13 +181,24 @@ struct PeLayout
                 AdaptiveFlash = std::make_unique<NativeSession>(
                     XdowsModelNativeModeFlash,
                     kFlashFeatureCount,
-                    directory / L"Xdows-Model-Flash.onnx");
-                // Pro 子会话的 FeatureCount 是融合模型输入维度（= 分支数），
-                // 这里只是构造初值，真实值由 Pro 子会话从融合模型元数据读取。
+                    ModelPath);
+                ModelPath = directory / L"Xdows-Model-Pro.onnx";
+                auto reviewPath = directory / L"Xdows-Model-Adaptive.onnx";
+                if (std::filesystem::exists(reviewPath))
+                {
+                    Session = std::make_unique<Ort::Session>(Env, reviewPath.c_str(), Options);
+                    ValidateReview(*Session);
+                    float recommended;
+                    if (Thresholds.AutoSelection && TryLoadRecommendedThreshold(ModelPath, XdowsModelNativeModePro, recommended))
+                        Thresholds.Recommended[XdowsModelNativeModePro] = recommended;
+                    ModelPath = reviewPath;
+                    return;
+                }
+                // Older deployments without the review model retain the five-branch cascade.
                 AdaptivePro = std::make_unique<NativeSession>(
                     XdowsModelNativeModePro,
                     kProBranchCount,
-                    directory / L"Xdows-Model-Pro.onnx");
+                    ModelPath);
                 return;
             }
 
@@ -241,6 +255,29 @@ struct PeLayout
                 float recommended = 0.0f;
                 if (TryLoadRecommendedThreshold(ModelPath, Mode, recommended))
                     Thresholds.Recommended[index] = recommended;
+            }
+        }
+
+        static void ValidateReview(Ort::Session& session)
+        {
+            Ort::AllocatorWithDefaultOptions allocator;
+            auto matches = [](const Ort::TypeInfo& info, ONNXTensorElementDataType type, int columns) {
+                auto tensor = info.GetTensorTypeAndShapeInfo();
+                auto shape = tensor.GetShape();
+                return tensor.GetElementType() == type && shape.size() == 2 &&
+                    (shape[0] == -1 || shape[0] == 1) && shape[1] == columns;
+            };
+            if (session.GetInputCount() != 2 || session.GetOutputCount() != 1 ||
+                std::strcmp(session.GetOutputNameAllocated(0, allocator).get(), "Probability.output") != 0 ||
+                !matches(session.GetOutputTypeInfo(0), ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, 1))
+                throw std::runtime_error("adaptive-review-interface-unexpected");
+            for (size_t i = 0; i < 2; ++i)
+            {
+                auto name = session.GetInputNameAllocated(i, allocator);
+                auto info = session.GetInputTypeInfo(i);
+                if (!std::strcmp(name.get(), "Features") && matches(info, ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT, kAdaptiveReviewCount)) continue;
+                if (!std::strcmp(name.get(), "Label") && matches(info, ONNX_TENSOR_ELEMENT_DATA_TYPE_BOOL, 1)) continue;
+                throw std::runtime_error("adaptive-review-input-unexpected");
             }
         }
 
@@ -2010,7 +2047,8 @@ struct PeLayout
 
     // 解析导入表与延迟导入表。没有导入目录、导入表损坏、解析中途越界都会得到明确的 Status，
     // 不做静默兜底：Status 本身也是特征的一部分，托管端用它做同样的区分。
-    void BuildImportBehaviorFeatures(const std::vector<std::uint8_t>& bytes, ImportBehaviorFeatures& result)
+    void BuildImportBehaviorFeatures(const std::vector<std::uint8_t>& bytes, ImportBehaviorFeatures& result,
+                                     bool adaptiveReview = false)
     {
         result = {};
 
@@ -2055,6 +2093,9 @@ struct PeLayout
             ? ImportParseStatusNoImportTable
             : status;
 
+        // In the managed cache uint.MaxValue + 1 wraps to zero. Adaptive replaces log(0) with zero.
+        if (adaptiveReview && context.ImportDirectorySize == UINT32_MAX)
+            context.ImportDirectorySize = 0;
         WriteImportStats(result, duplicateDllCount, ordinalApiCount, delayOrdinalApiCount,
                          context.ImportDirectorySize, namedApiCount);
     }
@@ -2066,6 +2107,121 @@ struct PeLayout
         features.insert(features.end(), import.DllBuckets.begin(), import.DllBuckets.end());
         features.insert(features.end(), import.ApiBuckets.begin(), import.ApiBuckets.end());
         features.insert(features.end(), import.Stats.begin(), import.Stats.end());
+    }
+
+    // AdaptiveReviewFeatures.WriteHeader. Only fields fully contained in the Flash head are used.
+    void WriteAdaptiveHeader(const std::vector<std::uint8_t>& h, float* f)
+    {
+        if (h.size() < 64) return;
+        const size_t pe = ReadUInt32(h, 60);
+        if (pe > h.size() - 24 || ReadUInt32(h, pe) != 0x4550) return;
+        const size_t opt = pe + 24, size = ReadUInt16(h, opt - 4);
+        if (size < 96 || size > h.size() - opt) return;
+        const auto u16 = [&](size_t offset) { return ReadUInt16(h, opt + offset); };
+        const auto u32 = [&](size_t offset) { return ReadUInt32(h, opt + offset); };
+        const size_t dirs = u16(0) == 0x10b ? 96 : u16(0) == 0x20b ? 112 : 0;
+        if (!dirs || size < dirs) return;
+        f[0] = static_cast<float>(pe);
+        f[1] = ReadUInt16(h, opt - 20);
+        f[2] = static_cast<float>(ReadUInt32(h, opt - 16) / (30 * 86400));
+        f[3] = static_cast<float>(ReadUInt32(h, opt - 8));
+        f[4] = static_cast<float>(size);
+        f[5] = ReadUInt16(h, opt - 2);
+        f[6] = u16(70);
+        f[7] = static_cast<float>(u16(44) * 65536u + u16(46));
+        f[8] = static_cast<float>(u32(16));
+        f[9] = static_cast<float>(u32(20));
+        f[10] = static_cast<float>(u32(32));
+        f[11] = static_cast<float>(u32(36));
+        f[12] = static_cast<float>(u32(60));
+        f[13] = static_cast<float>(u32(dirs - 4));
+        f[14] = static_cast<float>(u32(dirs == 96 ? 76 : 80));
+        f[15] = static_cast<float>(u32(dirs == 96 ? 84 : 96));
+        for (size_t i = 0; i < 16 && dirs + i * 8 + 8 <= size && i < u32(dirs - 4); ++i)
+            f[16 + i] = static_cast<float>(u32(dirs + i * 8));
+
+        const size_t sections = opt + size;
+        const size_t count = std::min<size_t>({96, ReadUInt16(h, opt - 18), (h.size() - sections) / 40});
+        for (size_t i = 0; i < count; ++i)
+        {
+            const size_t off = sections + 40 * i;
+            const auto length = ReadUInt32(h, off + 8), address = ReadUInt32(h, off + 12);
+            const auto raw = ReadUInt32(h, off + 16), flags = ReadUInt32(h, off + 36);
+            if (i < 4)
+            {
+                f[32 + i * 4] = static_cast<float>(length);
+                f[33 + i * 4] = static_cast<float>(raw);
+                f[34 + i * 4] = static_cast<float>(ReadUInt32(h, off + 20));
+                f[35 + i * 4] = static_cast<float>(flags);
+            }
+            if (h[off] == '.') f[48]++;
+            if (h[off] == 0) f[49]++;
+            constexpr const char* names[] = { ".text", ".rdata", ".data", ".rsrc", ".reloc" };
+            for (size_t j = 0; j < std::size(names); j++)
+                if (!std::memcmp(h.data() + off, names[j], std::strlen(names[j]) + 1)) f[50 + j]++;
+            if (flags & 0x02000000) f[55]++;
+            auto entry = u32(16);
+            if (entry >= address && entry - address < std::max(length, raw))
+            {
+                f[56] = static_cast<float>(flags);
+                f[57] = static_cast<float>(entry - address);
+                f[58] = f[57] / static_cast<float>(std::max(length, raw));
+                f[59] = static_cast<float>(static_cast<long long>(raw) - length);
+            }
+        }
+        std::string_view body(reinterpret_cast<const char*>(h.data()), h.size());
+        auto rich = body.substr(0, pe).find("Rich");
+        f[60] = rich == std::string_view::npos ? -1.0f : static_cast<float>(rich);
+        auto wide = [&](std::wstring_view name) {
+            return body.find(std::string_view(reinterpret_cast<const char*>(name.data()), name.size() * sizeof(wchar_t))) != std::string_view::npos;
+        };
+        f[61] = body.find("VS_VERSION_INFO") != std::string_view::npos || wide(L"VS_VERSION_INFO") ? 1.0f : 0.0f;
+        f[62] = wide(L"CompanyName") ? 1.0f : 0.0f;
+        f[63] = wide(L"OriginalFilename") ? 1.0f : 0.0f;
+    }
+
+    void WriteAdaptiveTokens(const std::vector<std::uint8_t>& h, float* tokens)
+    {
+        auto word = [](unsigned char b) { return IsLetter(b) || IsDigit(b); };
+        for (size_t i = 0; i < h.size();)
+        {
+            if (!word(h[i])) { ++i; continue; }
+            const bool wide = i + 3 < h.size() && !h[i + 1] && word(h[i + 2]) && !h[i + 3];
+            unsigned int length = 0;
+            std::uint32_t hash = kImportHashSeed;
+            while (i < h.size() && word(h[i]) && (!wide || (i + 1 < h.size() && !h[i + 1])))
+            {
+                hash = (hash ^ (h[i] | 32u)) * kImportHashPrime;
+                i += wide ? 2 : 1;
+                ++length;
+            }
+            if (length < 5 || length > 80) continue;
+            hash ^= hash >> 16;
+            float& slot = tokens[hash % kAdaptiveTokenCount];
+            const float token = static_cast<float>((hash % (1u << 20)) + 1);
+            if (!slot || token < slot) slot = token;
+        }
+    }
+
+    void AppendAdaptiveContext(const std::vector<std::uint8_t>& head, std::vector<float>& features)
+    {
+        AppendProStructuralFeatures(head, features);
+        ImportBehaviorFeatures imports;
+        BuildImportBehaviorFeatures(head, imports, true);
+        features.insert(features.end(), imports.Stats.begin(), imports.Stats.end());
+        features.resize(kAdaptiveReviewCount - 1, 0.0f);
+        auto* context = features.data() + kFlashFeatureCount;
+        for (int i = 0; i < 48; ++i)
+            if (!std::isfinite(context[i])) context[i] = 0;
+        WriteAdaptiveHeader(head, context + 48);
+        for (size_t i = 0; i < imports.DllBuckets.size(); ++i)
+            if (imports.DllBuckets[i]) context[112 + i % 64]++;
+        for (size_t i = 0; i < imports.ApiBuckets.size(); ++i)
+            if (imports.ApiBuckets[i]) context[176 + i % 192]++;
+        float* histogram = context + 368;
+        for (auto b : head) histogram[b]++;
+        for (int i = 0; i < 256; ++i) histogram[i] /= static_cast<float>(head.size());
+        WriteAdaptiveTokens(head, context + kAdaptiveContextCount);
     }
 
     bool ExtractFeaturesForMode(int mode, int featureCount, const std::vector<std::uint8_t>& bytes, std::vector<float>& features)
@@ -2692,7 +2848,7 @@ struct PeLayout
         case XdowsModelNativeModePro:
             return L"Xdows-Model-Pro.onnx";
         case XdowsModelNativeModeAdaptive:
-            return L"Xdows-Model-Pro.onnx";
+            return L"Xdows-Model-Flash.onnx";
         default:
             throw std::invalid_argument("invalid-model-mode");
         }
@@ -3010,7 +3166,7 @@ struct PeLayout
         return RunOnnxSession(session->Session.get(), branchCount, fusionFeatures, probability, error);
     }
 
-// T4：Adaptive 闪存阶段用分区域读取（只读 head+tail），escalate 才全量读。
+    // 复核模型直接使用 Flash 头部窗口，仅兼容旧版 Pro 级联时才全量读。
     // 与 Managed AdaptiveModelSession.ScanFile 语义一致（flash 阶段 FlashFeatureExtractor.ExtractFeatures(filePath)）。
     bool RunAdaptive(NativeSession* session,
                      const std::filesystem::path& path,
@@ -3019,7 +3175,7 @@ struct PeLayout
                      size_t totalSize,
                      float& probability, int& finalMode, std::wstring& error)
     {
-        if (session == nullptr || session->AdaptiveFlash == nullptr || session->AdaptivePro == nullptr)
+        if (session == nullptr || !session->AdaptiveFlash || (!session->Session && !session->AdaptivePro))
         {
             error = L"adaptive-session-not-ready";
             return false;
@@ -3033,6 +3189,15 @@ struct PeLayout
         {
             finalMode = XdowsModelNativeModeFlash;
             return true;
+        }
+
+        if (session->Session)
+        {
+            flashFeatures.reserve(kAdaptiveReviewCount);
+            AppendAdaptiveContext(head, flashFeatures);
+            flashFeatures.push_back(probability / 100.0f);
+            finalMode = XdowsModelNativeModeAdaptive;
+            return RunOnnxSession(session->Session.get(), kAdaptiveReviewCount, flashFeatures, probability, error);
         }
 
         std::vector<std::uint8_t> bytes;

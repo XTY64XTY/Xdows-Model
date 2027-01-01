@@ -10,6 +10,9 @@ public static class ModelLayout
 {
     public const string FlashFileName = "Xdows-Model-Flash.onnx";
 
+    /// <summary>Optional for older model directories, which use the original Flash → Pro cascade.</summary>
+    public const string AdaptiveReviewFileName = "Xdows-Model-Adaptive.onnx";
+
     /// <summary>Pro 融合模型文件名；分支模型名与模型清单名都由它推导。</summary>
     public const string ProFusionFileName = "Xdows-Model-Pro.onnx";
 

@@ -15,6 +15,7 @@
     <FileVersion>2.0.0.0</FileVersion>
     <InformationalVersion>v2</InformationalVersion>
     <ShouldUnsetParentConfigurationAndPlatform>false</ShouldUnsetParentConfigurationAndPlatform>
+    <DefineConstants Condition="'$(AdaptiveDefault)' == 'true'">$(DefineConstants);ADAPTIVE_DEFAULT</DefineConstants>
   </PropertyGroup>
 
   <ItemGroup>

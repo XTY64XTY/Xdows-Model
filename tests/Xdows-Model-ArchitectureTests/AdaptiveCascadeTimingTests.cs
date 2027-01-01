@@ -108,7 +108,7 @@ internal static class AdaptiveCascadeTimingTests
         }).ToList();
     }
 
-    // 冷（首次触碰）与热（重复取最小）两组：每桶的文件数、升级到 Pro 的个数、每文件耗时的平均与中位数；
+    // 冷（首次触碰）与热（重复取最小）两组：每桶的文件数、复核个数、每文件耗时的平均与中位数；
     // 有上一份结果时按文件配对，给出总量之比与逐文件倍数的中位数。
     private static void Print(List<Row> rows, List<(Row Previous, Row Current)>? pairs)
     {
@@ -121,8 +121,8 @@ internal static class AdaptiveCascadeTimingTests
             if (pairs != null)
                 paired.AddRange(pairs.Where(pair => BucketOf(pair.Current.Size) == bucket));
             long bytes = current.Sum(row => row.Size);
-            int escalated = current.Count(row => row.FinalMode == (int)ModelMode.Pro);
-            Console.WriteLine($"  TIME Adaptive {BucketNames[bucket]}：{current.Length} 个文件（{bytes / 1048576.0:F1} MiB），升级到 Pro {escalated} 个");
+            int escalated = current.Count(row => row.FinalMode != (int)ModelMode.Flash);
+            Console.WriteLine($"  TIME Adaptive {BucketNames[bucket]}：{current.Length} 个文件（{bytes / 1048576.0:F1} MiB），复核 {escalated} 个");
 
             foreach ((string Title, Func<Row, long> PickNs) in new (string Title, Func<Row, long> PickNs)[]
                      {
@@ -160,7 +160,7 @@ internal static class AdaptiveCascadeTimingTests
         return BucketUpperBounds.Length;
     }
 
-    private static byte[] CreatePe(int size)
+    internal static byte[] CreatePe(int size)
     {
         var bytes = new byte[size];
         bytes[0] = (byte)'M';

@@ -66,6 +66,7 @@ if ($nativeAvailable) {
 
 $requiredModels = @(
     "Xdows-Model-Flash.onnx",
+    "Xdows-Model-Adaptive.onnx",
     "Xdows-Model-Pro.onnx",
     "Xdows-Model-Pro-Standard.onnx",
     "Xdows-Model-Pro-Flash.onnx",

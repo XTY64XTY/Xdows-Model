@@ -9,7 +9,7 @@ public readonly record struct AdaptiveScanResult(ScanVerdict Verdict, float Prob
 /// <summary>
 /// Adaptive 级联单次扫描的四阶段耗时（仅在设置 <see cref="AdaptiveModelSession.PhaseObserver"/> 时记录）。
 /// FlashStage 包含 Flash 分区读取、特征提取与 Flash 推理；EscalationRead 是升级到 Pro 时续读整文件的额外耗时；
-/// ProExtraction 是 Standard 与 Pro 组合特征提取；OnnxInference 是 Pro 模型（含分支）推理。
+/// ProExtraction 是复核特征提取；OnnxInference 是复核推理。使用分区复核模型时无需续读。
 /// </summary>
 public readonly record struct AdaptiveScanPhases(
     TimeSpan FlashStage,
@@ -27,7 +27,8 @@ internal readonly record struct AdaptiveRecommendedThresholds(float Flash, float
 public sealed class AdaptiveModelSession : IDisposable
 {
     private readonly InferenceSession _flashSession;
-    private readonly InferenceSession _proSession;
+    private readonly InferenceSession _reviewSession;
+    private readonly bool _boundedReview;
     private readonly ProEnsembleSession? _proEnsemble;
     private readonly int _proSingleModelDimension;
     private readonly TrainingConfig _config;
@@ -43,23 +44,32 @@ public sealed class AdaptiveModelSession : IDisposable
     {
         _config = config;
         _recommended = recommended;
-        _flashSession = new InferenceSession(flashPath, ModelInvoker.CreateSessionOptions());
-        _proSession = new InferenceSession(proPath, ModelInvoker.CreateSessionOptions());
-
-        ValidateDimension(_flashSession, FeatureSchema.FlashFeatureCount, "Flash");
-        int proDimension = ProEnsembleSession.ReadFeatureDimension(_proSession);
-        if (proDimension == FeatureSchema.ProFusionFeatureCount)
+        string reviewPath = Path.Combine(Path.GetDirectoryName(proPath) ?? string.Empty, ModelLayout.AdaptiveReviewFileName);
+        _boundedReview = File.Exists(reviewPath);
+        using var options = ModelInvoker.CreateSessionOptions();
+        options.IntraOpNumThreads = 1;
+        _flashSession = new InferenceSession(flashPath, options);
+        try
         {
-            _proEnsemble = new ProEnsembleSession(proPath, proDimension);
+            ValidateDimension(_flashSession, FeatureSchema.FlashFeatureCount, "Flash");
+            _reviewSession = new InferenceSession(_boundedReview ? reviewPath : proPath, options);
+            int dimension = ProEnsembleSession.ReadFeatureDimension(_reviewSession);
+            if (_boundedReview)
+            {
+                ValidateReview(_reviewSession);
+            }
+            else if (dimension == FeatureSchema.ProFusionFeatureCount)
+                _proEnsemble = new ProEnsembleSession(proPath, dimension);
+            else if (dimension == FeatureSchema.ProHybridFeatureCount)
+                _proSingleModelDimension = dimension;
+            else
+                throw new InvalidOperationException($"Pro 模型维度为 {dimension}，期望融合维度 {FeatureSchema.ProFusionFeatureCount} 或混合特征维度 {FeatureSchema.ProHybridFeatureCount}。");
         }
-        else if (proDimension == FeatureSchema.ProHybridFeatureCount)
+        catch
         {
-            _proSingleModelDimension = proDimension;
-        }
-        else
-        {
-            throw new InvalidOperationException(
-                $"Pro 模型维度为 {proDimension}，期望融合维度 {FeatureSchema.ProFusionFeatureCount} 或混合特征维度 {FeatureSchema.ProHybridFeatureCount}。");
+            _reviewSession?.Dispose();
+            _flashSession.Dispose();
+            throw;
         }
     }
 
@@ -75,6 +85,7 @@ public sealed class AdaptiveModelSession : IDisposable
         // 整条级联只用一个句柄：Flash 阶段只读 head/tail 分区（≤512KB+128KB 的 I/O），避免为最终判定 Safe 的文件读全量；
         // 升级到 Pro 时把已读入的 head 直接当作整文件缓冲的前半段，只续读它之后的字节，不再丢弃重读。
         float[] flashFeatures;
+        float flashProbability;
         byte[] bytes;
         using (var fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.SequentialScan))
         {
@@ -83,7 +94,7 @@ public sealed class AdaptiveModelSession : IDisposable
                 throw new NotSupportedException("不支持该文件类型");
 
             flashFeatures = ReadFlashFeatures(fs, fileSize, out byte[] headBuf).ToFloatArray();
-            float flashProbability = ModelInvoker.RunProbability(
+            flashProbability = ModelInvoker.RunProbability(
                 _flashSession,
                 flashFeatures,
                 FeatureSchema.FlashFeatureCount);
@@ -103,23 +114,33 @@ public sealed class AdaptiveModelSession : IDisposable
                 return safeResult;
             }
 
-            bytes = ReadWholeFile(fs, headBuf, fileSize, filePath);
+            bytes = _boundedReview ? headBuf : ReadWholeFile(fs, headBuf, fileSize, filePath);
             if (phaseObserver != null)
-                readFinished = Stopwatch.GetTimestamp();
+                readFinished = _boundedReview ? flashFinished : Stopwatch.GetTimestamp();
         }
 
         if (!FeatureExtractor.IsPeFile(bytes))
             throw new NotSupportedException("不支持该文件类型");
 
-        // Standard 特征仍作为 Pro 混合输入的一部分，但不再加载或执行独立 Standard 模型。
-        float[] standardFeatures = FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
-        float[] proFeatures = AdaptiveFeatureComposer.ComposePro(bytes, standardFeatures, flashFeatures);
+        float[] reviewFeatures;
+        if (_boundedReview)
+        {
+            reviewFeatures = AdaptiveReviewFeatures.Compose(bytes, flashFeatures, flashProbability);
+        }
+        else
+        {
+            var standard = FeatureExtractor.ExtractFromBytes(bytes).ToFloatArray();
+            reviewFeatures = AdaptiveFeatureComposer.ComposePro(bytes, standard, flashFeatures);
+        }
         if (phaseObserver != null)
             extracted = Stopwatch.GetTimestamp();
-        float proProbability = _proEnsemble != null
-            ? _proEnsemble.Predict(_proSession, proFeatures)
-            : ModelInvoker.RunProbability(_proSession, proFeatures, _proSingleModelDimension);
-        AdaptiveScanResult result = CreateResult(proProbability, _config.ProThreshold, _recommended.Pro, ModelMode.Pro);
+        float probability = _proEnsemble != null
+            ? _proEnsemble.Predict(_reviewSession, reviewFeatures)
+            : ModelInvoker.RunProbability(_reviewSession, reviewFeatures, _boundedReview ? reviewFeatures.Length : _proSingleModelDimension);
+        if (!float.IsFinite(probability) || probability is < 0 or > 100)
+            throw new InvalidDataException("Adaptive 复核模型返回了无效概率。");
+        var finalMode = _boundedReview ? ModelMode.Adaptive : ModelMode.Pro;
+        AdaptiveScanResult result = CreateResult(probability, _config.ProThreshold, _recommended.Pro, finalMode);
         if (phaseObserver != null)
         {
             long finished = Stopwatch.GetTimestamp();
@@ -128,7 +149,7 @@ public sealed class AdaptiveModelSession : IDisposable
                 Stopwatch.GetElapsedTime(flashFinished, readFinished),
                 Stopwatch.GetElapsedTime(readFinished, extracted),
                 Stopwatch.GetElapsedTime(extracted, finished),
-                ModelMode.Pro));
+                finalMode));
         }
         return result;
     }
@@ -221,6 +242,18 @@ public sealed class AdaptiveModelSession : IDisposable
         return new AdaptiveScanResult(ScanVerdict.Clean, probability, mode);
     }
 
+    private static void ValidateReview(InferenceSession session)
+    {
+        static bool Matches(NodeMetadata node, Type type, int width) => node.IsTensor && node.ElementType == type &&
+            node.Dimensions is [-1 or 1, var columns] && columns == width;
+
+        if (session.InputMetadata.Count != 2 || session.OutputMetadata.Count != 1 ||
+            !session.InputMetadata.TryGetValue("Features", out var features) || !Matches(features, typeof(float), AdaptiveReviewFeatures.FeatureCount) ||
+            !session.InputMetadata.TryGetValue("Label", out var label) || !Matches(label, typeof(bool), 1) ||
+            !session.OutputMetadata.TryGetValue("Probability.output", out var output) || !Matches(output, typeof(float), 1))
+            throw new InvalidOperationException("Adaptive 复核模型的输入或概率输出不匹配。");
+    }
+
     private static void ValidateDimension(InferenceSession session, int expected, string name)
     {
         int actual = ProEnsembleSession.ReadFeatureDimension(session);
@@ -231,7 +264,7 @@ public sealed class AdaptiveModelSession : IDisposable
     public void Dispose()
     {
         _proEnsemble?.Dispose();
-        _proSession.Dispose();
+        _reviewSession.Dispose();
         _flashSession.Dispose();
     }
 }

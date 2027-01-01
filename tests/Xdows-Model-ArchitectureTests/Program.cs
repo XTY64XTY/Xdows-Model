@@ -178,10 +178,11 @@ AssertDecision(1, 96, AdaptiveIntermediateDecision.FinalSafe, "Flash high-confid
 AssertDecision(4, 96, AdaptiveIntermediateDecision.FinalSafe, "Flash safe-exit boundary");
 AssertDecision(4.0001f, 96, AdaptiveIntermediateDecision.Escalate, "Flash value above safe-exit boundary");
 AssertDecision(50, 96, AdaptiveIntermediateDecision.Escalate, "Flash uncertainty escalation");
-AssertDecision(99, 96, AdaptiveIntermediateDecision.Escalate, "Flash suspicious result must reach Pro");
+AssertDecision(99, 96, AdaptiveIntermediateDecision.Escalate, "Flash suspicious result must reach review");
 
 string peSamplePath = Path.Combine(Environment.SystemDirectory, "notepad.exe");
 AssertAdaptiveInvoker(peSamplePath);
+AssertAdaptiveReview();
 byte[] peBytes = File.ReadAllBytes(peSamplePath);
 float[] standardFeatures = FeatureExtractor.ExtractFromBytes(peBytes).ToFloatArray();
 float[] flashFeatures = FlashFeatureExtractor.ExtractFromBytes(peBytes).ToFloatArray();
@@ -272,6 +273,34 @@ static void AssertAdaptiveInvoker(string samplePath)
     }
 
     Console.WriteLine("PASS: ModelInvoker initializes and scans through Adaptive mode.");
+}
+
+static void AssertAdaptiveReview()
+{
+    string path = Path.Combine(Path.GetTempPath(), $"xdows-review-{Guid.NewGuid():N}.bin");
+    try
+    {
+        // Synthetic PE larger than both Flash windows. The new reviewer must reuse the head.
+        File.WriteAllBytes(path, AdaptiveCascadeTimingTests.CreatePe(1_200_003));
+        using var session = ModelInvoker.CreateAdaptiveSession(config: new TrainingConfig { FlashThreshold = 100 });
+        AdaptiveScanPhases? phases = null;
+        session.PhaseObserver = measured => phases = measured;
+        var result = session.ScanFile(path);
+        if (result.FinalMode != ModelMode.Adaptive || phases?.FinalMode != ModelMode.Adaptive ||
+            phases.Value.EscalationRead != TimeSpan.Zero || !float.IsFinite(result.Probability))
+            throw new InvalidOperationException("Adaptive must use the windowed review model without a second read.");
+        var tokens = new float[AdaptiveReviewFeatures.TokenCount];
+        AdaptiveReviewFeatures.WriteTokens("ExampleWord"u8, tokens);
+        var wide = new float[tokens.Length];
+        AdaptiveReviewFeatures.WriteTokens(System.Text.Encoding.Unicode.GetBytes("EXAMPLEWORD"), wide);
+        if (tokens.Count(value => value > 0) != 1 || !tokens.SequenceEqual(wide))
+            throw new InvalidOperationException("Adaptive ASCII/UTF-16 token normalization differs.");
+        Console.WriteLine("PASS: Adaptive reuses the Flash window and normalizes text across encodings.");
+    }
+    finally
+    {
+        File.Delete(path);
+    }
 }
 
 static void AssertDecision(float probability, double threshold, AdaptiveIntermediateDecision expected, string scenario)

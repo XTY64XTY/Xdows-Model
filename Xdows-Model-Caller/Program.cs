@@ -5,6 +5,11 @@ namespace Xdows_Model_Caller;
 
 internal static class Program
 {
+#if ADAPTIVE_DEFAULT
+    private const ModelMode DefaultMode = ModelMode.Adaptive;
+#else
+    private const ModelMode DefaultMode = ModelMode.Flash;
+#endif
     private sealed record CallerOptions(
         ModelMode Mode,
         string? ModelPath,
@@ -305,7 +310,7 @@ internal static class Program
         out CallerOptions options,
         out string? error)
     {
-        ModelMode mode = ModelMode.Flash;
+        ModelMode mode = DefaultMode;
         bool modeSpecified = false;
         string? modelPath = null;
         bool useFixedThreshold = false;
@@ -357,9 +362,6 @@ internal static class Program
             error = $"无法识别参数：{argument}";
             return false;
         }
-
-        if (engineProtocol && !modeSpecified)
-            mode = ModelMode.Flash;
 
         options = new CallerOptions(mode, modelPath, useFixedThreshold, engineProtocol);
         error = null;
@@ -413,12 +415,13 @@ internal static class Program
         Console.WriteLine("  Xdows-Model-Caller.exe [-f|-p|-a] [--model <模型路径>] [--engine]");
         Console.WriteLine();
         Console.WriteLine("推荐模式：");
-        Console.WriteLine("  -f                  Flash：轻量快速，偏低误报；不带参数与 BrewTotal 引擎模式默认使用此模型");
+        Console.WriteLine($"  默认模型：{DefaultMode}（含 BrewTotal 无参数启动）");
+        Console.WriteLine("  -f                  Flash：轻量快速，偏低误报");
         Console.WriteLine("  -a                  Adaptive：分阶段查杀，检出与误报平衡");
         Console.WriteLine();
         Console.WriteLine("直接评测模式：");
-        Console.WriteLine("  -p                  仅运行 Pro 模型；Adaptive 的末级模型");
-        Console.WriteLine("  Adaptive 先运行 Flash，必要时升级到 Pro。");
+        Console.WriteLine("  -p                  仅运行 Pro 模型");
+        Console.WriteLine("  Adaptive 先运行 Flash，再按需复核；旧模型目录使用 Pro 复核。");
         Console.WriteLine();
         Console.WriteLine("其他选项：");
         Console.WriteLine("  --model <路径>      指定模型文件；Adaptive 模式可指定模型目录");
