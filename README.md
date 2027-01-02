@@ -1,4 +1,4 @@
-# Xdows-Model v2
+# Xdows-Model V2.4-0102
 
 此版本基于 LightGBM
 

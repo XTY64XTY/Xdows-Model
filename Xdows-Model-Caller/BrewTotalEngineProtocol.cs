@@ -25,7 +25,7 @@ public sealed class BrewTotalEngineProtocol
     {
         _scan = scan ?? throw new ArgumentNullException(nameof(scan));
         _engineName = string.IsNullOrWhiteSpace(engineName) ? "Xdows-Model-Core" : engineName;
-        _engineVersion = string.IsNullOrWhiteSpace(engineVersion) ? "2.0.0" : engineVersion;
+        _engineVersion = string.IsNullOrWhiteSpace(engineVersion) ? "V2.4-0102" : engineVersion;
         _signatureVersion = string.IsNullOrWhiteSpace(signatureVersion) ? "model-schema-v3" : signatureVersion;
     }
 
